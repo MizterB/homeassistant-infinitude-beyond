@@ -385,19 +385,67 @@ async def test_activity_next_missing_is_quiet(infinitude, caplog):
     )
 
 
+def _manual_activity(infinitude) -> dict:
+    posts = [p for p in infinitude.posts if p["path"] == "/api/1/activity/manual"]
+    assert posts, "expected a POST to the manual activity endpoint"
+    return posts[-1]["data"]
+
+
 async def test_set_temperature_posts_manual_activity(infinitude):
+    # Fixture: system in heat, zone 1 htsp 68 / clsp 75.
     await infinitude.zones["1"].set_temperature(temperature=72)
 
-    activity_posts = [
-        p for p in infinitude.posts if p["path"] == "/api/1/activity/manual"
-    ]
-    assert activity_posts, "expected a POST to the manual activity endpoint"
-    data = activity_posts[0]["data"]
+    data = _manual_activity(infinitude)
     assert data["htsp"] == "72.0"
-    assert data["clsp"] == "72.0"
+    assert data["clsp"] == "75.0"  # heat mode: the cool setpoint is left alone
     assert "fan" in data
     # set_temperature should also place a hold.
     assert any(p["path"] == "/api/1/hold" for p in infinitude.posts)
+
+
+async def test_set_temperature_cool_mode_sets_only_clsp(infinitude):
+    infinitude._config["mode"] = "cool"
+    await infinitude.zones["1"].set_temperature(temperature=78)
+
+    data = _manual_activity(infinitude)
+    assert data["clsp"] == "78.0"
+    assert data["htsp"] == "68.0"
+
+
+async def test_set_temperature_pushes_other_setpoint_by_deadband(infinitude):
+    # A single setpoint that would cross the other one pushes it out of the way.
+    infinitude._config["cfgdead"] = "2"
+    await infinitude.zones["1"].set_temperature(temperature=76)  # heat, clsp 75
+    data = _manual_activity(infinitude)
+    assert (data["htsp"], data["clsp"]) == ("76.0", "78.0")
+
+    infinitude._config["mode"] = "cool"
+    infinitude._config["cfgdead"] = "2"
+    await infinitude.zones["1"].set_temperature(temperature=66)  # cool, htsp 68
+    data = _manual_activity(infinitude)
+    assert (data["htsp"], data["clsp"]) == ("64.0", "66.0")
+
+
+async def test_set_temperature_without_deadband_never_inverts(infinitude):
+    # No cfgdead in the fixture: pushed just far enough not to cross.
+    await infinitude.zones["1"].set_temperature(temperature=77)
+    data = _manual_activity(infinitude)
+    assert (data["htsp"], data["clsp"]) == ("77.0", "77.0")
+
+
+async def test_set_temperature_explicit_heat_and_cool_unchanged(infinitude):
+    await infinitude.zones["1"].set_temperature(
+        temperature_heat=66, temperature_cool=79
+    )
+    data = _manual_activity(infinitude)
+    assert (data["htsp"], data["clsp"]) == ("66.0", "79.0")
+
+
+async def test_set_temperature_rejects_inverted_pair_with_readable_message(infinitude):
+    with pytest.raises(ValueError, match=r"\(80\).*\(70\)"):
+        await infinitude.zones["1"].set_temperature(
+            temperature_heat=80, temperature_cool=70
+        )
 
 
 async def test_set_fan_mode_posts_manual_activity(infinitude):
