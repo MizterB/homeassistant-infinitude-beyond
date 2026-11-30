@@ -24,6 +24,9 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# How long a requested HVAC mode is reported before Infinitude confirms it.
+PENDING_MODE_TIMEOUT = timedelta(minutes=2)
+
 CONNECT_TIMEOUT: int = 30
 UPDATE_TIMEOUT: int = 30
 
@@ -372,6 +375,7 @@ class InfinitudeSystem:
     def __init__(self, infinitude: Infinitude) -> None:
         """Initialize the InfinitudeSystem object."""
         self._infinitude = infinitude
+        self._pending_mode: tuple[str, datetime] | None = None
 
     @property
     def _config(self) -> dict:
@@ -513,6 +517,16 @@ class InfinitudeSystem:
     def hvac_mode(self) -> HVACMode | None:
         """HVAC mode."""
         val = self._config.get("mode")
+        # Infinitude keeps reporting the previous mode until the thermostat
+        # next checks in (~10 s). Report a just-requested mode meanwhile, so a
+        # setpoint sent straight after a mode change (as Versatile Thermostat
+        # and automations do) is applied to the new mode's setpoint.
+        if (
+            self._pending_mode is not None
+            and self._pending_mode[0] != val
+            and datetime.now() - self._pending_mode[1] < PENDING_MODE_TIMEOUT
+        ):
+            val = self._pending_mode[0]
         if not val:
             return None
         mode = next((m for m in HVACMode if m.value == val), None)
@@ -522,7 +536,22 @@ class InfinitudeSystem:
 
     async def set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set the HVAC mode."""
-        await self._infinitude.modify_config({"mode": hvac_mode.value})
+        self._pending_mode = (hvac_mode.value, datetime.now())
+        try:
+            await self._infinitude.modify_config({"mode": hvac_mode.value})
+        except Exception:
+            # The change didn't happen: report the real mode again right away.
+            self._pending_mode = None
+            raise
+
+    @property
+    def deadband(self) -> float:
+        """Minimum gap between the heat and cool setpoints (cfgdead), 0 if unknown."""
+        val = self._config.get("cfgdead")
+        try:
+            return float(val) if val else 0.0
+        except (TypeError, ValueError):
+            return 0.0
 
     @property
     def filter_level(self) -> int | None:
@@ -1199,25 +1228,43 @@ class InfinitudeZone:
         temperature_heat: float | None = None,
         temperature_cool: float | None = None,
     ) -> None:
-        """Set new target temperature."""
+        """Set new target temperature.
+
+        A single ``temperature`` sets the setpoint for the current mode only
+        (heat -> htsp, cool -> clsp); in any other mode it sets both, as before.
+        If it would cross the other setpoint, that one is pushed out of the way
+        by the system's heat/cool deadband so the pair never inverts (#81).
+        """
+
+        mode = self.hvac_mode
+        single = (
+            temperature is not None
+            and temperature_heat is None
+            and temperature_cool is None
+        )
 
         cool = self.temperature_cool
-        if temperature_cool:
+        if temperature_cool is not None:
             cool = temperature_cool
-        elif temperature:
+        elif temperature is not None and mode != HVACMode.HEAT:
             cool = temperature
 
         heat = self.temperature_heat
-        if temperature_heat:
+        if temperature_heat is not None:
             heat = temperature_heat
-        elif temperature:
+        elif temperature is not None and mode != HVACMode.COOL:
             heat = temperature
+
+        if single and heat is not None and cool is not None:
+            deadband = self._infinitude.system.deadband
+            if mode == HVACMode.HEAT and cool < heat + deadband:
+                cool = heat + deadband
+            elif mode == HVACMode.COOL and heat > cool - deadband:
+                heat = cool - deadband
 
         if heat > cool:
             raise ValueError(
-                "Heating temperature (%s) cannot be greater than cooling temperature (%s)",
-                heat,
-                cool,
+                f"Heating temperature ({heat}) cannot be greater than cooling temperature ({cool})"
             )
 
         # Update the 'manual' activity with the updated temperatures
