@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from re import match
 
 from aiohttp import ClientSession
@@ -723,22 +723,37 @@ class InfinitudeSystem:
             return None
 
     def _vacation_datetime(self, value) -> datetime | None:
-        """Parse a vacation window timestamp, tolerating single-digit fields."""
+        """Parse a vacation window timestamp, tolerating single-digit fields.
+
+        Infinitude's UI writes UTC with a Z, but its default dates and this
+        client write local time with no offset.  The result is always local.
+        """
         if not isinstance(value, str):
             return None
         matches = match(
-            r"^(\d{4})-(\d{1,2})-(\d{1,2})T(\d{2}):(\d{2})(?::(\d{2}))?", value
+            r"^(\d{4})-(\d{1,2})-(\d{1,2})T(\d{2}):(\d{2})(?::(\d{2}))?"
+            r"(Z|[+-]\d{2}:?\d{2})?",
+            value,
         )
         if not matches:
             return None
         year, month, day, hour, minute = (int(g) for g in matches.groups()[:5])
         second = int(matches.group(6) or 0)
-        try:
-            return datetime(
-                year, month, day, hour, minute, second, tzinfo=self.local_timezone
+        offset = matches.group(7)
+        if offset is None:
+            tz = self.local_timezone
+        elif offset == "Z":
+            tz = UTC
+        else:
+            sign = -1 if offset[0] == "-" else 1
+            tz = timezone(
+                sign * timedelta(hours=int(offset[1:3]), minutes=int(offset[-2:]))
             )
+        try:
+            dt = datetime(year, month, day, hour, minute, second, tzinfo=tz)
         except ValueError:
             return None
+        return dt.astimezone(self.local_timezone)
 
     @property
     def vacation_state(self) -> str:
