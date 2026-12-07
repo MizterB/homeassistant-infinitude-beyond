@@ -199,6 +199,30 @@ async def test_vacation_state_active_via_zone_beats_stale_window(infinitude):
     assert infinitude.system.vacation_state == "active"
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2024-06-01T21:00:00Z",
+        "2024-06-01T21:00:00+00:00",
+        "2024-06-01T21:00:00+0000",
+        "2024-06-01T17:00:00-04:00",
+    ],
+)
+async def test_vacation_start_converts_offset_to_local(infinitude, value):
+    # Fixture localTime is -05:00, so each of these is 16:00 local.
+    infinitude._config["vacstart"] = value
+    start = infinitude.system.vacation_start
+    assert (start.hour, start.minute) == (16, 0)
+    assert start.utcoffset() == timedelta(hours=-5)
+
+
+async def test_vacation_start_without_offset_is_local(infinitude):
+    infinitude._config["vacstart"] = "2024-06-01T21:00"
+    start = infinitude.system.vacation_start
+    assert (start.hour, start.minute) == (21, 0)
+    assert start.utcoffset() == timedelta(hours=-5)
+
+
 def _last_config_post(infinitude):
     """Config the integration posted via the full-document save."""
     posts = [p for p in infinitude.posts if p["path"] == "/systems/infinitude"]
