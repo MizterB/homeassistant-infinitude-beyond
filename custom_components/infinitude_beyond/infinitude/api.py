@@ -1170,11 +1170,7 @@ class InfinitudeZone:
             # Convert until to string
             until_str = until.strftime("%H:%M")
         elif mode == HoldMode.UNTIL:
-            # There is no next scheduled activity to hold until.  This happens
-            # when the program has no enabled periods within the window that
-            # _update_activities() scans.  "Hold until the next activity" then
-            # means "hold indefinitely", so fall back to that instead of
-            # raising AttributeError on until.minute.
+            # Nothing scheduled to hold until, so hold indefinitely.
             _LOGGER.debug(
                 "Zone %s has no next scheduled activity, holding indefinitely",
                 self.id,
