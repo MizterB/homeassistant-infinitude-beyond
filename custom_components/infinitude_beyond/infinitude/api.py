@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from re import match
 
@@ -26,6 +27,7 @@ _LOGGER = logging.getLogger(__name__)
 
 CONNECT_TIMEOUT: int = 30
 UPDATE_TIMEOUT: int = 30
+STATUS_STALE_AFTER: float = 600
 
 # Known equipment status values -> translation slugs. Unknown values pass
 # through as-is (see _opstat_slug).
@@ -86,6 +88,8 @@ class Infinitude:
         self._energy: dict = {}
         self._profile: dict = {}
         self._warned_post_non_json: bool = False
+        self._status_advanced_at: float | None = None
+        self._warned_status_stale: bool = False
 
         if not self._session or self._session.closed:
             self._session = ClientSession()
@@ -294,6 +298,7 @@ class Infinitude:
                     self._fetch_energy(),
                     self._fetch_profile(),
                 )
+                self._track_status_time(status)
                 self._status = status
                 self._config = config
                 self._energy = energy
@@ -333,6 +338,35 @@ class Infinitude:
             if zone.enabled:
                 zone._update_activities()
 
+        stale = self.status_stale
+        if stale and not self._warned_status_stale:
+            _LOGGER.warning(
+                "The thermostat has not reported to Infinitude for %s minutes;"
+                " Infinitude is serving its last saved status",
+                int(STATUS_STALE_AFTER // 60),
+            )
+        elif not stale and self._warned_status_stale:
+            _LOGGER.info("The thermostat is reporting to Infinitude again")
+        self._warned_status_stale = stale
+
+    def _track_status_time(self, status: dict | None) -> None:
+        """Note when the thermostat's localTime last changed."""
+        local_time = (status or {}).get("localTime")
+        previous = (self._status or {}).get("localTime")
+        if self._status_advanced_at is None or local_time != previous:
+            self._status_advanced_at = time.monotonic()
+
+    @property
+    def status_stale(self) -> bool:
+        """Whether Infinitude is serving a saved status the thermostat stopped updating.
+
+        Timed on this host's monotonic clock, never against the thermostat's
+        own clock.  A status with no localTime is never stale.
+        """
+        if not (self._status or {}).get("localTime"):
+            return False
+        return time.monotonic() - self._status_advanced_at >= STATUS_STALE_AFTER
+
     async def _update_status(self, status) -> None:
         """Status update handler."""
         # The recursive diff exists purely to build a debug log line, so skip it
@@ -348,6 +382,7 @@ class Infinitude:
                     _LOGGER.debug("Status changed: %s", significant_changes)
             except Exception as e:
                 _LOGGER.debug("Exception while comparing status changes: %s", e)
+        self._track_status_time(status)
         self._status = status
 
     async def _update_config(self, config) -> None:
@@ -404,10 +439,10 @@ class InfinitudeSystem:
     def connected(self) -> bool:
         """Whether Infinitude is returning live thermostat data.
 
-        An empty status means Infinitude is reachable but the thermostat isn't
-        reporting to it.
+        An empty status means the thermostat has never reported to Infinitude;
+        a stale one means it has stopped.
         """
-        return bool(self._status)
+        return bool(self._status) and not self._infinitude.status_stale
 
     @property
     def brand(self) -> str | None:
