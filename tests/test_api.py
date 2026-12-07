@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import re
 from datetime import timedelta
+from types import SimpleNamespace
 
 import infinitude.api as api_module
 import pytest
@@ -303,6 +304,57 @@ async def test_local_time_timezone(infinitude):
     # Fixture localTime carries a -05:00 offset.
     lt = infinitude.system.local_time
     assert lt.utcoffset().total_seconds() == -5 * 3600
+
+
+def _fake_clock(monkeypatch, start: float) -> list[float]:
+    """Drive the client's monotonic clock without touching the event loop's."""
+    clock = [start]
+    monkeypatch.setattr(api_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    return clock
+
+
+async def test_connected_until_status_stops_advancing(infinitude, monkeypatch):
+    clock = _fake_clock(monkeypatch, infinitude._status_advanced_at)
+    assert infinitude.system.connected
+
+    # Infinitude keeps serving the same saved status.
+    clock[0] += api_module.STATUS_STALE_AFTER - 1
+    await infinitude._update_status(dict(infinitude._status))
+    assert infinitude.system.connected
+    clock[0] += 1
+    assert not infinitude.system.connected
+
+    # The thermostat reports again.
+    await infinitude._update_status(
+        {**infinitude._status, "localTime": "2024-01-15T08:20:00-05:00"}
+    )
+    assert infinitude.system.connected
+
+
+async def test_stale_status_warns_once_and_logs_recovery(
+    infinitude, monkeypatch, caplog
+):
+    clock = _fake_clock(monkeypatch, infinitude._status_advanced_at)
+    clock[0] += api_module.STATUS_STALE_AFTER
+    with caplog.at_level(logging.INFO, logger=api_module.__name__):
+        await infinitude.update()
+        await infinitude.update()
+        stale = [r for r in caplog.records if "has not reported" in r.message]
+        assert len(stale) == 1 and stale[0].levelno == logging.WARNING
+
+        # The server still serves the fixture localTime, so this looks like
+        # an advance on the next update.
+        infinitude._status["localTime"] = "2024-01-15T07:59:45-05:00"
+        await infinitude.update()
+        assert "reporting to Infinitude again" in caplog.text
+    assert infinitude.system.connected
+
+
+async def test_status_without_local_time_is_never_stale(infinitude, monkeypatch):
+    clock = _fake_clock(monkeypatch, infinitude._status_advanced_at)
+    infinitude._status.pop("localTime")
+    clock[0] += api_module.STATUS_STALE_AFTER * 10
+    assert infinitude.system.connected
 
 
 async def test_scheduled_and_next_activity_computed(infinitude):
