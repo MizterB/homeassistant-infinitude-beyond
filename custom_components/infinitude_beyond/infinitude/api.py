@@ -1063,9 +1063,8 @@ class InfinitudeZone:
         dt = self._infinitude.system.local_time
         if dt is None:
             return None
-        total_minutes = int(until_hh) * 60 + int(until_mm)
-        day_offset, minute_of_day = divmod(total_minutes, 24 * 60)
-        hour, minute = divmod(minute_of_day, 60)
+        total_minutes = (int(until_hh) * 60 + int(until_mm)) % (24 * 60)
+        hour, minute = divmod(total_minutes, 60)
         until_dt = datetime(
             dt.year,
             dt.month,
@@ -1073,8 +1072,8 @@ class InfinitudeZone:
             hour,
             minute,
             tzinfo=self._infinitude.system.local_timezone,
-        ) + timedelta(days=day_offset)
-        if day_offset == 0 and until_dt < dt:
+        )
+        if until_dt < dt:
             until_dt = until_dt + timedelta(days=1)
         return until_dt
 

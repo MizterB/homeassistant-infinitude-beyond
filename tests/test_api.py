@@ -396,6 +396,19 @@ async def test_hold_until_normalizes_extended_hour(infinitude):
     assert (hold_until.hour, hold_until.minute) == (1, 0)
 
 
+async def test_hold_until_extended_hour_after_midnight(infinitude):
+    # Read at 00:30, 25:00 is 01:00 the same day.
+    infinitude._status["localTime"] = "2024-01-16T00:30:00-05:00"
+    zcfg = next(z for z in infinitude._config["zones"]["zone"] if z["id"] == "1")
+    zcfg["hold"] = "on"
+    zcfg["holdActivity"] = "manual"
+    zcfg["otmr"] = "25:00"
+
+    hold_until = infinitude.zones["1"].hold_until
+    assert hold_until is not None
+    assert hold_until.isoformat() == "2024-01-16T01:00:00-05:00"
+
+
 async def test_hold_indefinite_when_otmr_forever(infinitude):
     # Infinitude stores otmr="forever" for an indefinite hold. hold_until must
     # treat that as no time component (and not crash on split(":")).
