@@ -1068,12 +1068,16 @@ class InfinitudeZone:
             return None
         until_hh, until_mm = val.split(":")
         dt = self._infinitude.system.local_time
+        if dt is None:
+            return None
+        total_minutes = (int(until_hh) * 60 + int(until_mm)) % (24 * 60)
+        hour, minute = divmod(total_minutes, 60)
         until_dt = datetime(
             dt.year,
             dt.month,
             dt.day,
-            int(until_hh),
-            int(until_mm),
+            hour,
+            minute,
             tzinfo=self._infinitude.system.local_timezone,
         )
         if until_dt < dt:
