@@ -7,24 +7,27 @@
   by a real in-process `aiohttp` test server (`conftest.py`), so the suite is not
   coupled to aiohttp's internal mocking API.
 - **Layer 2 — Home Assistant integration (`ha/`).** Uses
-  `pytest-homeassistant-custom-component` to drive the config flow and entity
-  platforms. It is **skipped automatically** when Home Assistant isn't installed
-  (so Layer 1 can run in a minimal env) via `pytest.importorskip` and
-  `collect_ignore_glob` in the parent `conftest.py`.
+  [`pytest-homeassistant`](https://github.com/home-assistant/core/tree/dev/packages/pytest-homeassistant),
+  published by Home Assistant core with every release, to drive the config flow
+  and entity platforms. It is **skipped automatically** when Home Assistant
+  isn't installed (so Layer 1 can run in a minimal env) via `collect_ignore`
+  in the parent `conftest.py`. With Home Assistant installed but the harness
+  missing, collection fails rather than skipping.
 
 ## Running
 
 ```bash
 scripts/setup     # install Layer 1 test deps
 scripts/test      # run pytest (Layer 2 is skipped unless HA is installed)
-scripts/lint      # ruff check tests/
+scripts/lint      # ruff check .
 
-# To also run Layer 2 locally:
-pip install pytest-homeassistant-custom-component
+# To also run Layer 2 locally (installs the latest Home Assistant release):
+pip install -r requirements.dev.txt
 pytest
 ```
 
-Both layers target Python 3.14.
+Both layers target Python 3.14. CI also runs Layer 2 against the newest Home
+Assistant pre-release, as a non-blocking job.
 
 ## Fixtures (`fixtures/`)
 
@@ -50,10 +53,7 @@ moment the bug is fixed:
 
 | Test | Issue |
 |------|-------|
-| `test_post_non_json_body_does_not_crash` | #38 / #39 — `_post` crashes on a non-JSON/empty body |
 | `test_compare_data_handles_type_change` | #18 — `_compare_data` calls `.keys()` on a non-dict |
-| `test_hold_until_prefers_config_otmr` | "Hold indefinitely" mislabel (reads lagging `status.otmr`) |
-| `test_update_activities_terminates_without_schedule` | #42 — infinite day-walk with no active schedule |
 
 ## Future: end-to-end against a real Infinitude
 

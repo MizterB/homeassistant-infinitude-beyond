@@ -1,6 +1,8 @@
-# Full dev environment for the devcontainer: a runnable Home Assistant, the
-# Layer 2 test harness, and the Layer 1 test deps.
-homeassistant>=2024.1.0
+# Full dev environment, used by the devcontainer and the Layer 2 CI job: a
+# runnable Home Assistant, the Layer 2 test harness, and the Layer 1 test deps.
+# pytest-homeassistant pins the homeassistant release it ships with.  Keep the
+# floor: the 0.1.x releases on PyPI are an unrelated package of the same name.
+homeassistant
 colorlog
-pytest-homeassistant-custom-component
+pytest-homeassistant>=2026.11
 -r requirements.test.txt

@@ -100,9 +100,9 @@ def test_target_temperature_is_none_in_auto():
     zone.hvac_action = InfHVACAction.ACTIVE_COOL
     zone.temperature_heat = 68.0
     zone.temperature_cool = 75.0
-    assert entity.target_temperature is None
-    assert entity.target_temperature_low == 68.0
-    assert entity.target_temperature_high == 75.0
+    assert entity.native_target_temperature is None
+    assert entity.native_target_temperature_low == 68.0
+    assert entity.native_target_temperature_high == 75.0
 
 
 @pytest.mark.parametrize(
@@ -119,9 +119,9 @@ def test_target_temperature_single_mode_returns_setpoint(mode, attr, value):
     entity, zone = _make_entity()
     zone.hvac_mode = mode
     setattr(zone, attr, value)
-    assert entity.target_temperature == value
-    assert entity.target_temperature_low is None
-    assert entity.target_temperature_high is None
+    assert entity.native_target_temperature == value
+    assert entity.native_target_temperature_low is None
+    assert entity.native_target_temperature_high is None
 
 
 async def test_preset_mode_reports_vacation():

@@ -1,8 +1,9 @@
 """Fixtures for Layer 2 — Home Assistant integration tests.
 
-Requires `pytest-homeassistant-custom-component`. If it (and Home Assistant)
-are not installed, this whole subtree is skipped — see ``importorskip`` below and
-``collect_ignore_glob`` in the parent conftest.
+Requires `pytest-homeassistant`. The parent conftest leaves this subtree out
+when Home Assistant isn't installed. Import the harness directly rather than
+through ``importorskip``: a skip here would report all of Layer 2 as one
+skipped test and still pass.
 """
 
 from __future__ import annotations
@@ -11,15 +12,9 @@ import json
 from pathlib import Path
 
 import pytest
-
-pytest.importorskip("pytest_homeassistant_custom_component")
-
-from homeassistant.const import CONF_HOST, CONF_PORT, CONF_SSL  # noqa: E402
-from pytest_homeassistant_custom_component.common import (  # noqa: E402
-    MockConfigEntry,
-)
-
-from custom_components.infinitude_beyond.const import DOMAIN  # noqa: E402
+from custom_components.infinitude_beyond.const import DOMAIN
+from homeassistant.const import CONF_HOST, CONF_PORT, CONF_SSL
+from pytest_homeassistant.common import MockConfigEntry
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 HOST = "test"
@@ -31,12 +26,6 @@ UNIQUE_ID = f"{HOST}:{PORT}"
 
 def _load(name: str) -> dict:
     return json.loads((FIXTURES / name).read_text())
-
-
-@pytest.fixture(autouse=True)
-def auto_enable_custom_integrations(enable_custom_integrations):
-    """Load the custom integration for every test in this subtree."""
-    yield
 
 
 @pytest.fixture

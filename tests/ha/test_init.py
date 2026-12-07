@@ -53,6 +53,17 @@ async def test_climate_target_temperature_supported_in_any_mode(
     assert feats & ClimateEntityFeature.TARGET_TEMPERATURE_RANGE
 
 
+async def test_climate_uses_no_deprecated_members(
+    hass, mock_infinitude, config_entry, caplog
+):
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert hass.states.async_all("climate")
+    assert "provides the deprecated" not in caplog.text
+
+
 async def test_unload_entry(hass, mock_infinitude, config_entry):
     config_entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(config_entry.entry_id)

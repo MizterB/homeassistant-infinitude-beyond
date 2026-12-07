@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
 from custom_components.infinitude_beyond.sensor import ZONE_SENSORS
+from homeassistant.const import UnitOfTemperature
 from homeassistant.helpers import entity_registry as er
+from homeassistant.util.unit_system import METRIC_SYSTEM, US_CUSTOMARY_SYSTEM
 
 
 def test_occupancy_sensor_gated_on_value():
@@ -110,3 +115,50 @@ async def test_vacation_sensor_registers_and_reports_state(
     assert vac.unique_id == f"{config_entry.entry_id}_system_vacation"
     # Fixture has vacat off -> disabled.
     assert hass.states.get(vac.entity_id).state == "disabled"
+
+
+def _remock(mock, **status_overrides):
+    """Re-register the Infinitude endpoints with status fields overridden."""
+    base = "http://test:3000"
+    fixtures = Path(__file__).resolve().parents[1] / "fixtures"
+    payloads = {
+        name: json.loads((fixtures / f"{name}.json").read_text())
+        for name in ("status", "config", "energy", "profile")
+    }
+    for key, value in status_overrides.items():
+        payloads["status"][key] = [value]
+    mock.clear_requests()
+    mock.get(f"{base}/api/status/", json=payloads["status"])
+    mock.get(f"{base}/api/config/", json=payloads["config"])
+    mock.get(f"{base}/energy.json", json=payloads["energy"])
+    mock.get(f"{base}/profile.json", json=payloads["profile"])
+
+
+@pytest.mark.parametrize(
+    ("cfgem", "oat", "units", "value", "unit"),
+    [
+        # Infinitude reports oat in Fahrenheit even when cfgem is C.
+        ("C", "46", METRIC_SYSTEM, 7.8, UnitOfTemperature.CELSIUS),
+        ("C", "46", US_CUSTOMARY_SYSTEM, 46.0, UnitOfTemperature.FAHRENHEIT),
+        ("F", "34", US_CUSTOMARY_SYSTEM, 34.0, UnitOfTemperature.FAHRENHEIT),
+        ("F", "34", METRIC_SYSTEM, 1.1, UnitOfTemperature.CELSIUS),
+    ],
+)
+async def test_outside_temperature_is_fahrenheit(
+    hass, mock_infinitude, config_entry, cfgem, oat, units, value, unit
+):
+    hass.config.units = units
+    _remock(mock_infinitude, cfgem=cfgem, oat=oat)
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    outside = next(
+        s
+        for s in hass.states.async_all("sensor")
+        if s.attributes.get("friendly_name", "").endswith("Outside temperature")
+    )
+    assert outside.attributes["unit_of_measurement"] == unit
+    assert float(outside.state) == pytest.approx(value, abs=0.05)
+    entry = er.async_get(hass).async_get(outside.entity_id)
+    assert entry.options["sensor"]["suggested_display_precision"] == 1

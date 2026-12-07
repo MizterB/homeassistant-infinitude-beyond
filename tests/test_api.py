@@ -139,6 +139,16 @@ async def test_properties_tolerate_missing_payloads(infinitude):
     assert infinitude.zones["1"].temperature_current is None
 
 
+async def test_temperature_outside_is_float_fahrenheit_with_celsius_cfgem(infinitude):
+    infinitude._status["cfgem"] = "C"
+    infinitude._status["oat"] = "46"
+    assert infinitude.system.temperature_unit is TemperatureUnit.CELSIUS
+    value = infinitude.system.temperature_outside
+    assert isinstance(value, float)
+    assert value == 46.0
+
+
+
 async def test_set_heat_source_posts_config(infinitude):
     await infinitude.system.set_heat_source(HeatSource.HEATPUMP)
     assert _last_config_post(infinitude)["heatsource"] == ["odu only"]
@@ -383,6 +393,32 @@ async def test_hold_until_prefers_config_otmr(infinitude):
     assert zone.hold_mode is HoldMode.UNTIL
 
 
+async def test_hold_until_normalizes_extended_hour(infinitude):
+    zcfg = next(z for z in infinitude._config["zones"]["zone"] if z["id"] == "1")
+    zcfg["hold"] = "on"
+    zcfg["holdActivity"] = "manual"
+    zcfg["otmr"] = "25:00"
+
+    zone = infinitude.zones["1"]
+    hold_until = zone.hold_until
+    assert hold_until is not None
+    assert hold_until.date() == infinitude.system.local_time.date() + timedelta(days=1)
+    assert (hold_until.hour, hold_until.minute) == (1, 0)
+
+
+async def test_hold_until_extended_hour_after_midnight(infinitude):
+    # Read at 00:30, 25:00 is 01:00 the same day.
+    infinitude._status["localTime"] = "2024-01-16T00:30:00-05:00"
+    zcfg = next(z for z in infinitude._config["zones"]["zone"] if z["id"] == "1")
+    zcfg["hold"] = "on"
+    zcfg["holdActivity"] = "manual"
+    zcfg["otmr"] = "25:00"
+
+    hold_until = infinitude.zones["1"].hold_until
+    assert hold_until is not None
+    assert hold_until.isoformat() == "2024-01-16T01:00:00-05:00"
+
+
 async def test_hold_indefinite_when_otmr_forever(infinitude):
     # Infinitude stores otmr="forever" for an indefinite hold. hold_until must
     # treat that as no time component (and not crash on split(":")).
@@ -435,6 +471,30 @@ async def test_update_activities_terminates_without_schedule(infinitude, monkeyp
 
     assert not walked_unbounded, "_update_activities walked past a week (unbounded)"
     assert zone.activity_next is None  # no enabled schedule -> no next activity
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        (HoldMode.UNTIL, {"hold": HoldState.ON.value, "until": "forever"}),
+        (HoldMode.INDEFINITE, {"hold": HoldState.ON.value, "until": "forever"}),
+        (HoldMode.OFF, {"hold": HoldState.OFF.value, "until": ""}),
+    ],
+)
+async def test_set_hold_mode_without_next_activity(infinitude, mode, expected):
+    from tests.conftest import load_fixture
+
+    infinitude._config = infinitude._simplify_json(
+        load_fixture("config_no_schedule.json")["data"]
+    )
+    zone = infinitude.zones["1"]
+    zone._update_activities()
+    assert zone.activity_next_start is None
+
+    await zone.set_hold_mode(mode=mode)
+
+    hold = [p for p in infinitude.posts if p["path"] == "/api/1/hold"][-1]["data"]
+    assert {key: hold[key] for key in expected} == expected
 
 
 async def test_update_activities_handles_after_midnight_wrap(infinitude):

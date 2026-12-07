@@ -335,34 +335,41 @@ class Infinitude:
 
     async def _update_status(self, status) -> None:
         """Status update handler."""
-        try:
-            changes = self._compare_data(self._status, status)
-            # Filter out changes that are only related to localTime
-            significant_changes = {k: v for k, v in changes.items() if k != "localTime"}
-            if significant_changes:
-                _LOGGER.debug("Status changed: %s", significant_changes)
-        except Exception as e:
-            _LOGGER.debug("Exception while comparing status changes: %s", e)
+        # The recursive diff exists purely to build a debug log line, so skip it
+        # entirely unless debug logging is on.
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            try:
+                changes = self._compare_data(self._status, status)
+                # Filter out changes that are only related to localTime
+                significant_changes = {
+                    k: v for k, v in changes.items() if k != "localTime"
+                }
+                if significant_changes:
+                    _LOGGER.debug("Status changed: %s", significant_changes)
+            except Exception as e:
+                _LOGGER.debug("Exception while comparing status changes: %s", e)
         self._status = status
 
     async def _update_config(self, config) -> None:
         """Config update handler."""
-        try:
-            changes = self._compare_data(self._config, config)
-            if changes:
-                _LOGGER.debug("Config changed: %s", changes)
-        except Exception as e:
-            _LOGGER.debug("Exception while comparing config changes: %s", e)
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            try:
+                changes = self._compare_data(self._config, config)
+                if changes:
+                    _LOGGER.debug("Config changed: %s", changes)
+            except Exception as e:
+                _LOGGER.debug("Exception while comparing config changes: %s", e)
         self._config = config
 
     async def _update_energy(self, energy) -> None:
         """Energy update handler."""
-        try:
-            changes = self._compare_data(self._energy, energy)
-            if changes:
-                _LOGGER.debug("Energy changed: %s", changes)
-        except Exception as e:
-            _LOGGER.debug("Exception while comparing energy changes: %s", e)
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            try:
+                changes = self._compare_data(self._energy, energy)
+                if changes:
+                    _LOGGER.debug("Energy changed: %s", changes)
+            except Exception as e:
+                _LOGGER.debug("Exception while comparing energy changes: %s", e)
         self._energy = energy
 
 
@@ -568,12 +575,12 @@ class InfinitudeSystem:
         return int(val)
 
     @property
-    def temperature_outside(self) -> int | None:
-        """Outside temperature."""
+    def temperature_outside(self) -> float | None:
+        """Outside temperature, always in Fahrenheit whatever cfgem says."""
         val = self._status.get("oat")
         if not val:
             return None
-        return int(val)
+        return float(val)
 
     @property
     def has_idu(self) -> bool:
@@ -1073,12 +1080,16 @@ class InfinitudeZone:
             return None
         until_hh, until_mm = val.split(":")
         dt = self._infinitude.system.local_time
+        if dt is None:
+            return None
+        total_minutes = (int(until_hh) * 60 + int(until_mm)) % (24 * 60)
+        hour, minute = divmod(total_minutes, 60)
         until_dt = datetime(
             dt.year,
             dt.month,
             dt.day,
-            int(until_hh),
-            int(until_mm),
+            hour,
+            minute,
             tzinfo=self._infinitude.system.local_timezone,
         )
         if until_dt < dt:
@@ -1172,13 +1183,22 @@ class InfinitudeZone:
         if until is None:
             until = self.activity_next_start
 
-        # Round until to the nearest 15-min interval
-        until_min = until.minute
-        nearest_fifteen = int(round(until_min / 15) * 15)
-        until = until + timedelta(minutes=nearest_fifteen - until_min)
+        until_str = ""
+        if until is not None:
+            # Round until to the nearest 15-min interval
+            until_min = until.minute
+            nearest_fifteen = int(round(until_min / 15) * 15)
+            until = until + timedelta(minutes=nearest_fifteen - until_min)
 
-        # Convert until to string
-        until_str = until.strftime("%H:%M")
+            # Convert until to string
+            until_str = until.strftime("%H:%M")
+        elif mode == HoldMode.UNTIL:
+            # Nothing scheduled to hold until, so hold indefinitely.
+            _LOGGER.debug(
+                "Zone %s has no next scheduled activity, holding indefinitely",
+                self.id,
+            )
+            mode = HoldMode.INDEFINITE
 
         # Use dedicated API endpoint for hold
         # See https://github.com/nebulous/infinitude/blob/3672528b5b977c60508c00f2cae092e616f4eef3/infinitude#L194
