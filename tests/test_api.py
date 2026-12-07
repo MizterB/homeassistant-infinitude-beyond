@@ -437,6 +437,30 @@ async def test_update_activities_terminates_without_schedule(infinitude, monkeyp
     assert zone.activity_next is None  # no enabled schedule -> no next activity
 
 
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        (HoldMode.UNTIL, {"hold": HoldState.ON.value, "until": "forever"}),
+        (HoldMode.INDEFINITE, {"hold": HoldState.ON.value, "until": "forever"}),
+        (HoldMode.OFF, {"hold": HoldState.OFF.value, "until": ""}),
+    ],
+)
+async def test_set_hold_mode_without_next_activity(infinitude, mode, expected):
+    from tests.conftest import load_fixture
+
+    infinitude._config = infinitude._simplify_json(
+        load_fixture("config_no_schedule.json")["data"]
+    )
+    zone = infinitude.zones["1"]
+    zone._update_activities()
+    assert zone.activity_next_start is None
+
+    await zone.set_hold_mode(mode=mode)
+
+    hold = [p for p in infinitude.posts if p["path"] == "/api/1/hold"][-1]["data"]
+    assert {key: hold[key] for key in expected} == expected
+
+
 async def test_update_activities_handles_after_midnight_wrap(infinitude):
     # A period whose time wraps past midnight (sleep@00:00 listed after wake@06:00)
     # belongs to the next day, not the same day. The fixture clock is Monday 08:00,
