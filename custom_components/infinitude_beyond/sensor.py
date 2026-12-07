@@ -18,7 +18,6 @@ from homeassistant.helpers.typing import StateType
 
 from . import InfinitudeDataUpdateCoordinator, InfinitudeEntity
 from .const import DOMAIN
-from .infinitude.const import TemperatureUnit as InfTemperatureUnit
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -94,6 +93,8 @@ SYSTEM_SENSORS: tuple[InfinitudeSensorDescription, ...] = (
         key="temperature_outside",
         name="Outside temperature",
         device_class=SensorDeviceClass.TEMPERATURE,
+        native_unit_of_measurement=UnitOfTemperature.FAHRENHEIT,
+        suggested_display_precision=1,
         value_fn=lambda entity: entity.system.temperature_outside,
     ),
     InfinitudeSensorDescription(
@@ -282,13 +283,3 @@ class InfinitudeSensorEntity(InfinitudeEntity, SensorEntity):
     def native_value(self) -> StateType:
         """Return the state."""
         return self.entity_description.value_fn(self)
-
-    @property
-    def native_unit_of_measurement(self) -> str | None:
-        """Return the native unit of measurement."""
-        if self.device_class == SensorDeviceClass.TEMPERATURE:
-            if self.system.temperature_unit == InfTemperatureUnit.CELSIUS:
-                return UnitOfTemperature.CELSIUS
-            else:
-                return UnitOfTemperature.FAHRENHEIT
-        return self.entity_description.native_unit_of_measurement

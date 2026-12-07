@@ -575,12 +575,12 @@ class InfinitudeSystem:
         return int(val)
 
     @property
-    def temperature_outside(self) -> int | None:
-        """Outside temperature."""
+    def temperature_outside(self) -> float | None:
+        """Outside temperature, always in Fahrenheit whatever cfgem says."""
         val = self._status.get("oat")
         if not val:
             return None
-        return int(val)
+        return float(val)
 
     @property
     def has_idu(self) -> bool:
