@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import re
 from datetime import timedelta
+from types import SimpleNamespace
 
 import infinitude.api as api_module
 import pytest
@@ -139,6 +140,16 @@ async def test_properties_tolerate_missing_payloads(infinitude):
     assert infinitude.zones["1"].temperature_current is None
 
 
+async def test_temperature_outside_is_float_fahrenheit_with_celsius_cfgem(infinitude):
+    infinitude._status["cfgem"] = "C"
+    infinitude._status["oat"] = "46"
+    assert infinitude.system.temperature_unit is TemperatureUnit.CELSIUS
+    value = infinitude.system.temperature_outside
+    assert isinstance(value, float)
+    assert value == 46.0
+
+
+
 async def test_set_heat_source_posts_config(infinitude):
     await infinitude.system.set_heat_source(HeatSource.HEATPUMP)
     assert _last_config_post(infinitude)["heatsource"] == ["odu only"]
@@ -187,6 +198,30 @@ async def test_vacation_state_active_via_zone_beats_stale_window(infinitude):
     zstatus = next(z for z in infinitude._status["zones"]["zone"] if z["id"] == "1")
     zstatus["currentActivity"] = "vacation"
     assert infinitude.system.vacation_state == "active"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2024-06-01T21:00:00Z",
+        "2024-06-01T21:00:00+00:00",
+        "2024-06-01T21:00:00+0000",
+        "2024-06-01T17:00:00-04:00",
+    ],
+)
+async def test_vacation_start_converts_offset_to_local(infinitude, value):
+    # Fixture localTime is -05:00, so each of these is 16:00 local.
+    infinitude._config["vacstart"] = value
+    start = infinitude.system.vacation_start
+    assert (start.hour, start.minute) == (16, 0)
+    assert start.utcoffset() == timedelta(hours=-5)
+
+
+async def test_vacation_start_without_offset_is_local(infinitude):
+    infinitude._config["vacstart"] = "2024-06-01T21:00"
+    start = infinitude.system.vacation_start
+    assert (start.hour, start.minute) == (21, 0)
+    assert start.utcoffset() == timedelta(hours=-5)
 
 
 def _last_config_post(infinitude):
@@ -269,6 +304,57 @@ async def test_local_time_timezone(infinitude):
     # Fixture localTime carries a -05:00 offset.
     lt = infinitude.system.local_time
     assert lt.utcoffset().total_seconds() == -5 * 3600
+
+
+def _fake_clock(monkeypatch, start: float) -> list[float]:
+    """Drive the client's monotonic clock without touching the event loop's."""
+    clock = [start]
+    monkeypatch.setattr(api_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    return clock
+
+
+async def test_connected_until_status_stops_advancing(infinitude, monkeypatch):
+    clock = _fake_clock(monkeypatch, infinitude._status_advanced_at)
+    assert infinitude.system.connected
+
+    # Infinitude keeps serving the same saved status.
+    clock[0] += api_module.STATUS_STALE_AFTER - 1
+    await infinitude._update_status(dict(infinitude._status))
+    assert infinitude.system.connected
+    clock[0] += 1
+    assert not infinitude.system.connected
+
+    # The thermostat reports again.
+    await infinitude._update_status(
+        {**infinitude._status, "localTime": "2024-01-15T08:20:00-05:00"}
+    )
+    assert infinitude.system.connected
+
+
+async def test_stale_status_warns_once_and_logs_recovery(
+    infinitude, monkeypatch, caplog
+):
+    clock = _fake_clock(monkeypatch, infinitude._status_advanced_at)
+    clock[0] += api_module.STATUS_STALE_AFTER
+    with caplog.at_level(logging.INFO, logger=api_module.__name__):
+        await infinitude.update()
+        await infinitude.update()
+        stale = [r for r in caplog.records if "has not reported" in r.message]
+        assert len(stale) == 1 and stale[0].levelno == logging.WARNING
+
+        # The server still serves the fixture localTime, so this looks like
+        # an advance on the next update.
+        infinitude._status["localTime"] = "2024-01-15T07:59:45-05:00"
+        await infinitude.update()
+        assert "reporting to Infinitude again" in caplog.text
+    assert infinitude.system.connected
+
+
+async def test_status_without_local_time_is_never_stale(infinitude, monkeypatch):
+    clock = _fake_clock(monkeypatch, infinitude._status_advanced_at)
+    infinitude._status.pop("localTime")
+    clock[0] += api_module.STATUS_STALE_AFTER * 10
+    assert infinitude.system.connected
 
 
 async def test_scheduled_and_next_activity_computed(infinitude):
@@ -383,6 +469,32 @@ async def test_hold_until_prefers_config_otmr(infinitude):
     assert zone.hold_mode is HoldMode.UNTIL
 
 
+async def test_hold_until_normalizes_extended_hour(infinitude):
+    zcfg = next(z for z in infinitude._config["zones"]["zone"] if z["id"] == "1")
+    zcfg["hold"] = "on"
+    zcfg["holdActivity"] = "manual"
+    zcfg["otmr"] = "25:00"
+
+    zone = infinitude.zones["1"]
+    hold_until = zone.hold_until
+    assert hold_until is not None
+    assert hold_until.date() == infinitude.system.local_time.date() + timedelta(days=1)
+    assert (hold_until.hour, hold_until.minute) == (1, 0)
+
+
+async def test_hold_until_extended_hour_after_midnight(infinitude):
+    # Read at 00:30, 25:00 is 01:00 the same day.
+    infinitude._status["localTime"] = "2024-01-16T00:30:00-05:00"
+    zcfg = next(z for z in infinitude._config["zones"]["zone"] if z["id"] == "1")
+    zcfg["hold"] = "on"
+    zcfg["holdActivity"] = "manual"
+    zcfg["otmr"] = "25:00"
+
+    hold_until = infinitude.zones["1"].hold_until
+    assert hold_until is not None
+    assert hold_until.isoformat() == "2024-01-16T01:00:00-05:00"
+
+
 async def test_hold_indefinite_when_otmr_forever(infinitude):
     # Infinitude stores otmr="forever" for an indefinite hold. hold_until must
     # treat that as no time component (and not crash on split(":")).
@@ -435,6 +547,30 @@ async def test_update_activities_terminates_without_schedule(infinitude, monkeyp
 
     assert not walked_unbounded, "_update_activities walked past a week (unbounded)"
     assert zone.activity_next is None  # no enabled schedule -> no next activity
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        (HoldMode.UNTIL, {"hold": HoldState.ON.value, "until": "forever"}),
+        (HoldMode.INDEFINITE, {"hold": HoldState.ON.value, "until": "forever"}),
+        (HoldMode.OFF, {"hold": HoldState.OFF.value, "until": ""}),
+    ],
+)
+async def test_set_hold_mode_without_next_activity(infinitude, mode, expected):
+    from tests.conftest import load_fixture
+
+    infinitude._config = infinitude._simplify_json(
+        load_fixture("config_no_schedule.json")["data"]
+    )
+    zone = infinitude.zones["1"]
+    zone._update_activities()
+    assert zone.activity_next_start is None
+
+    await zone.set_hold_mode(mode=mode)
+
+    hold = [p for p in infinitude.posts if p["path"] == "/api/1/hold"][-1]["data"]
+    assert {key: hold[key] for key in expected} == expected
 
 
 async def test_update_activities_handles_after_midnight_wrap(infinitude):

@@ -3,7 +3,8 @@
 import asyncio
 import json
 import logging
-from datetime import datetime, timedelta, timezone
+import time
+from datetime import UTC, datetime, timedelta, timezone
 from re import match
 
 from aiohttp import ClientSession
@@ -26,6 +27,7 @@ _LOGGER = logging.getLogger(__name__)
 
 CONNECT_TIMEOUT: int = 30
 UPDATE_TIMEOUT: int = 30
+STATUS_STALE_AFTER: float = 600
 
 # Known equipment status values -> translation slugs. Unknown values pass
 # through as-is (see _opstat_slug).
@@ -86,6 +88,8 @@ class Infinitude:
         self._energy: dict = {}
         self._profile: dict = {}
         self._warned_post_non_json: bool = False
+        self._status_advanced_at: float | None = None
+        self._warned_status_stale: bool = False
 
         if not self._session or self._session.closed:
             self._session = ClientSession()
@@ -294,6 +298,7 @@ class Infinitude:
                     self._fetch_energy(),
                     self._fetch_profile(),
                 )
+                self._track_status_time(status)
                 self._status = status
                 self._config = config
                 self._energy = energy
@@ -333,36 +338,73 @@ class Infinitude:
             if zone.enabled:
                 zone._update_activities()
 
+        stale = self.status_stale
+        if stale and not self._warned_status_stale:
+            _LOGGER.warning(
+                "The thermostat has not reported to Infinitude for %s minutes;"
+                " Infinitude is serving its last saved status",
+                int(STATUS_STALE_AFTER // 60),
+            )
+        elif not stale and self._warned_status_stale:
+            _LOGGER.info("The thermostat is reporting to Infinitude again")
+        self._warned_status_stale = stale
+
+    def _track_status_time(self, status: dict | None) -> None:
+        """Note when the thermostat's localTime last changed."""
+        local_time = (status or {}).get("localTime")
+        previous = (self._status or {}).get("localTime")
+        if self._status_advanced_at is None or local_time != previous:
+            self._status_advanced_at = time.monotonic()
+
+    @property
+    def status_stale(self) -> bool:
+        """Whether Infinitude is serving a saved status the thermostat stopped updating.
+
+        Timed on this host's monotonic clock, never against the thermostat's
+        own clock.  A status with no localTime is never stale.
+        """
+        if not (self._status or {}).get("localTime"):
+            return False
+        return time.monotonic() - self._status_advanced_at >= STATUS_STALE_AFTER
+
     async def _update_status(self, status) -> None:
         """Status update handler."""
-        try:
-            changes = self._compare_data(self._status, status)
-            # Filter out changes that are only related to localTime
-            significant_changes = {k: v for k, v in changes.items() if k != "localTime"}
-            if significant_changes:
-                _LOGGER.debug("Status changed: %s", significant_changes)
-        except Exception as e:
-            _LOGGER.debug("Exception while comparing status changes: %s", e)
+        # The recursive diff exists purely to build a debug log line, so skip it
+        # entirely unless debug logging is on.
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            try:
+                changes = self._compare_data(self._status, status)
+                # Filter out changes that are only related to localTime
+                significant_changes = {
+                    k: v for k, v in changes.items() if k != "localTime"
+                }
+                if significant_changes:
+                    _LOGGER.debug("Status changed: %s", significant_changes)
+            except Exception as e:
+                _LOGGER.debug("Exception while comparing status changes: %s", e)
+        self._track_status_time(status)
         self._status = status
 
     async def _update_config(self, config) -> None:
         """Config update handler."""
-        try:
-            changes = self._compare_data(self._config, config)
-            if changes:
-                _LOGGER.debug("Config changed: %s", changes)
-        except Exception as e:
-            _LOGGER.debug("Exception while comparing config changes: %s", e)
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            try:
+                changes = self._compare_data(self._config, config)
+                if changes:
+                    _LOGGER.debug("Config changed: %s", changes)
+            except Exception as e:
+                _LOGGER.debug("Exception while comparing config changes: %s", e)
         self._config = config
 
     async def _update_energy(self, energy) -> None:
         """Energy update handler."""
-        try:
-            changes = self._compare_data(self._energy, energy)
-            if changes:
-                _LOGGER.debug("Energy changed: %s", changes)
-        except Exception as e:
-            _LOGGER.debug("Exception while comparing energy changes: %s", e)
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            try:
+                changes = self._compare_data(self._energy, energy)
+                if changes:
+                    _LOGGER.debug("Energy changed: %s", changes)
+            except Exception as e:
+                _LOGGER.debug("Exception while comparing energy changes: %s", e)
         self._energy = energy
 
 
@@ -397,10 +439,10 @@ class InfinitudeSystem:
     def connected(self) -> bool:
         """Whether Infinitude is returning live thermostat data.
 
-        An empty status means Infinitude is reachable but the thermostat isn't
-        reporting to it.
+        An empty status means the thermostat has never reported to Infinitude;
+        a stale one means it has stopped.
         """
-        return bool(self._status)
+        return bool(self._status) and not self._infinitude.status_stale
 
     @property
     def brand(self) -> str | None:
@@ -568,12 +610,12 @@ class InfinitudeSystem:
         return int(val)
 
     @property
-    def temperature_outside(self) -> int | None:
-        """Outside temperature."""
+    def temperature_outside(self) -> float | None:
+        """Outside temperature, always in Fahrenheit whatever cfgem says."""
         val = self._status.get("oat")
         if not val:
             return None
-        return int(val)
+        return float(val)
 
     @property
     def has_idu(self) -> bool:
@@ -681,22 +723,37 @@ class InfinitudeSystem:
             return None
 
     def _vacation_datetime(self, value) -> datetime | None:
-        """Parse a vacation window timestamp, tolerating single-digit fields."""
+        """Parse a vacation window timestamp, tolerating single-digit fields.
+
+        Infinitude's UI writes UTC with a Z, but its default dates and this
+        client write local time with no offset.  The result is always local.
+        """
         if not isinstance(value, str):
             return None
         matches = match(
-            r"^(\d{4})-(\d{1,2})-(\d{1,2})T(\d{2}):(\d{2})(?::(\d{2}))?", value
+            r"^(\d{4})-(\d{1,2})-(\d{1,2})T(\d{2}):(\d{2})(?::(\d{2}))?"
+            r"(Z|[+-]\d{2}:?\d{2})?",
+            value,
         )
         if not matches:
             return None
         year, month, day, hour, minute = (int(g) for g in matches.groups()[:5])
         second = int(matches.group(6) or 0)
-        try:
-            return datetime(
-                year, month, day, hour, minute, second, tzinfo=self.local_timezone
+        offset = matches.group(7)
+        if offset is None:
+            tz = self.local_timezone
+        elif offset == "Z":
+            tz = UTC
+        else:
+            sign = -1 if offset[0] == "-" else 1
+            tz = timezone(
+                sign * timedelta(hours=int(offset[1:3]), minutes=int(offset[-2:]))
             )
+        try:
+            dt = datetime(year, month, day, hour, minute, second, tzinfo=tz)
         except ValueError:
             return None
+        return dt.astimezone(self.local_timezone)
 
     @property
     def vacation_state(self) -> str:
@@ -1061,12 +1118,16 @@ class InfinitudeZone:
             return None
         until_hh, until_mm = val.split(":")
         dt = self._infinitude.system.local_time
+        if dt is None:
+            return None
+        total_minutes = (int(until_hh) * 60 + int(until_mm)) % (24 * 60)
+        hour, minute = divmod(total_minutes, 60)
         until_dt = datetime(
             dt.year,
             dt.month,
             dt.day,
-            int(until_hh),
-            int(until_mm),
+            hour,
+            minute,
             tzinfo=self._infinitude.system.local_timezone,
         )
         if until_dt < dt:
@@ -1160,13 +1221,22 @@ class InfinitudeZone:
         if until is None:
             until = self.activity_next_start
 
-        # Round until to the nearest 15-min interval
-        until_min = until.minute
-        nearest_fifteen = int(round(until_min / 15) * 15)
-        until = until + timedelta(minutes=nearest_fifteen - until_min)
+        until_str = ""
+        if until is not None:
+            # Round until to the nearest 15-min interval
+            until_min = until.minute
+            nearest_fifteen = int(round(until_min / 15) * 15)
+            until = until + timedelta(minutes=nearest_fifteen - until_min)
 
-        # Convert until to string
-        until_str = until.strftime("%H:%M")
+            # Convert until to string
+            until_str = until.strftime("%H:%M")
+        elif mode == HoldMode.UNTIL:
+            # Nothing scheduled to hold until, so hold indefinitely.
+            _LOGGER.debug(
+                "Zone %s has no next scheduled activity, holding indefinitely",
+                self.id,
+            )
+            mode = HoldMode.INDEFINITE
 
         # Use dedicated API endpoint for hold
         # See https://github.com/nebulous/infinitude/blob/3672528b5b977c60508c00f2cae092e616f4eef3/infinitude#L194

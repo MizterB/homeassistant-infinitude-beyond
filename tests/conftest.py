@@ -33,7 +33,9 @@ FIXTURES = Path(__file__).parent / "fixtures"
 try:
     import homeassistant  # noqa: F401
 except ImportError:
-    collect_ignore_glob = ["ha/*"]
+    # Ignore the directory, not a glob of its files: a glob still imports
+    # tests/ha/conftest.py, which needs Home Assistant.
+    collect_ignore = ["ha"]
 
 
 def load_fixture(name: str) -> dict:
