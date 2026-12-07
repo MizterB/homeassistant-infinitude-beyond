@@ -139,6 +139,16 @@ async def test_properties_tolerate_missing_payloads(infinitude):
     assert infinitude.zones["1"].temperature_current is None
 
 
+async def test_temperature_outside_is_float_fahrenheit_with_celsius_cfgem(infinitude):
+    infinitude._status["cfgem"] = "C"
+    infinitude._status["oat"] = "46"
+    assert infinitude.system.temperature_unit is TemperatureUnit.CELSIUS
+    value = infinitude.system.temperature_outside
+    assert isinstance(value, float)
+    assert value == 46.0
+
+
+
 async def test_set_heat_source_posts_config(infinitude):
     await infinitude.system.set_heat_source(HeatSource.HEATPUMP)
     assert _last_config_post(infinitude)["heatsource"] == ["odu only"]
