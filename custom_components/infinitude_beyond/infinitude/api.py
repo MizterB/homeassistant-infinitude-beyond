@@ -567,6 +567,15 @@ class InfinitudeSystem:
         await self._infinitude.modify_config({"mode": hvac_mode.value})
 
     @property
+    def deadband(self) -> float:
+        """Minimum gap between the heat and cool setpoints (cfgdead), 0 if unknown."""
+        val = self._config.get("cfgdead")
+        try:
+            return float(val) if val else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    @property
     def filter_level(self) -> int | None:
         """Filter level."""
         val = self._status.get("filtrlvl")
@@ -1269,25 +1278,43 @@ class InfinitudeZone:
         temperature_heat: float | None = None,
         temperature_cool: float | None = None,
     ) -> None:
-        """Set new target temperature."""
+        """Set new target temperature.
+
+        A single ``temperature`` sets the setpoint for the current mode only
+        (heat -> htsp, cool -> clsp); in any other mode it sets both, as before.
+        If it would cross the other setpoint, that one is pushed out of the way
+        by the system's heat/cool deadband so the pair never inverts.
+        """
+
+        mode = self.hvac_mode
+        single = (
+            temperature is not None
+            and temperature_heat is None
+            and temperature_cool is None
+        )
 
         cool = self.temperature_cool
-        if temperature_cool:
+        if temperature_cool is not None:
             cool = temperature_cool
-        elif temperature:
+        elif temperature is not None and mode != HVACMode.HEAT:
             cool = temperature
 
         heat = self.temperature_heat
-        if temperature_heat:
+        if temperature_heat is not None:
             heat = temperature_heat
-        elif temperature:
+        elif temperature is not None and mode != HVACMode.COOL:
             heat = temperature
+
+        if single and heat is not None and cool is not None:
+            deadband = self._infinitude.system.deadband
+            if mode == HVACMode.HEAT and cool < heat + deadband:
+                cool = heat + deadband
+            elif mode == HVACMode.COOL and heat > cool - deadband:
+                heat = cool - deadband
 
         if heat > cool:
             raise ValueError(
-                "Heating temperature (%s) cannot be greater than cooling temperature (%s)",
-                heat,
-                cool,
+                f"Heating temperature ({heat}) cannot be greater than cooling temperature ({cool})"
             )
 
         # Update the 'manual' activity with the updated temperatures
