@@ -12,6 +12,7 @@ Tests are grouped into:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from datetime import timedelta
@@ -407,6 +408,44 @@ async def test_set_fan_mode_posts_manual_activity(infinitude):
         p for p in infinitude.posts if p["path"] == "/api/1/activity/manual"
     ]
     assert activity_posts[0]["data"]["fan"] == "high"
+
+
+async def test_setpoint_waits_for_config_save_in_progress(infinitude):
+    # Home Assistant can run both service calls at once. modify_config saves the
+    # whole document it read, so a setpoint written in between would be lost.
+    await asyncio.gather(
+        infinitude.system.set_hvac_mode(HVACMode.COOL),
+        infinitude.zones["1"].set_temperature(temperature=76),
+    )
+    assert [p["path"] for p in infinitude.posts] == [
+        "/systems/infinitude",
+        "/api/1/activity/manual",
+        "/api/1/hold",
+    ]
+
+
+async def test_config_save_waits_for_setpoint_in_progress(infinitude):
+    await asyncio.gather(
+        infinitude.zones["1"].set_temperature(temperature=76),
+        infinitude.system.set_hvac_mode(HVACMode.COOL),
+    )
+    assert [p["path"] for p in infinitude.posts] == [
+        "/api/1/activity/manual",
+        "/api/1/hold",
+        "/systems/infinitude",
+    ]
+
+
+async def test_failed_config_save_does_not_block_later_writes(infinitude, monkeypatch):
+    async def boom(*_):
+        raise ConnectionError
+
+    monkeypatch.setattr(infinitude, "_post_json", boom)
+    with pytest.raises(ConnectionError):
+        await infinitude.system.set_hvac_mode(HVACMode.COOL)
+    async with asyncio.timeout(5):
+        await infinitude.zones["1"].set_temperature(temperature=72)
+    assert infinitude.posts[-1]["path"] == "/api/1/hold"
 
 
 # --------------------------------------------------------------------------- #
