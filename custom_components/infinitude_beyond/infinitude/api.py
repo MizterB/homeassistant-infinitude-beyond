@@ -62,9 +62,10 @@ def _opstat_slug(value) -> str | None:
 def _vacation_datetime_str(dt: datetime) -> str:
     """Format a vacation timestamp the way Infinitude's UI writes it.
 
-    Local wall-clock, minute precision, no offset (e.g. 2026-07-01T10:00).
+    UTC with a Z (e.g. 2026-07-01T14:00:00Z).  Without an offset, the
+    thermostat can't be relied on to read it as local time.
     """
-    return dt.strftime("%Y-%m-%dT%H:%M")
+    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _serialize_writes(func):
@@ -752,8 +753,8 @@ class InfinitudeSystem:
     def _vacation_datetime(self, value) -> datetime | None:
         """Parse a vacation window timestamp, tolerating single-digit fields.
 
-        Infinitude's UI writes UTC with a Z, but its default dates and this
-        client write local time with no offset.  The result is always local.
+        Infinitude's UI writes UTC with a Z, but its default dates are local
+        time with no offset.  The result is always local.
         """
         if not isinstance(value, str):
             return None
@@ -851,16 +852,24 @@ class InfinitudeSystem:
     ) -> None:
         """Write vacation config in a single request.
 
-        When enabling without an explicit window (or with a stale/past one),
-        default to the next quarter hour .. seven days later.
+        Enabling fills in what's missing when the configured window is absent or
+        past: start at the next quarter hour, end seven days after the start.
+        A start or end with no timezone is local time.
         """
-        # Write local wall-clock: reads apply the system timezone, so the
-        # written value must be in that same frame.
         tz = self.local_timezone
-        if start is not None:
-            start = start.replace(tzinfo=tz) if start.tzinfo is None else start.astimezone(tz)
-        if end is not None:
-            end = end.replace(tzinfo=tz) if end.tzinfo is None else end.astimezone(tz)
+        if start is not None and start.tzinfo is None:
+            start = start.replace(tzinfo=tz)
+        if end is not None and end.tzinfo is None:
+            end = end.replace(tzinfo=tz)
+
+        if enabled:
+            now = self.local_time or datetime.now(tz=tz)
+            cur_start, cur_end = self.vacation_start, self.vacation_end
+            if start is None and (not cur_start or not cur_end or cur_end <= now):
+                start = now.replace(second=0, microsecond=0)
+                start += timedelta(minutes=15 - start.minute % 15)
+            if start and end is None and (not cur_end or cur_end <= start):
+                end = start + timedelta(days=7)
 
         changes: dict = {}
         if enabled is not None:
@@ -875,15 +884,6 @@ class InfinitudeSystem:
             changes["vacmaxt"] = str(float(cool))
         if fan is not None:
             changes["vacfan"] = fan.value
-
-        if changes.get("vacat") == "on" and start is None and end is None:
-            now = self.local_time
-            cur_start, cur_end = self.vacation_start, self.vacation_end
-            if not cur_start or not cur_end or (now and cur_end <= now):
-                base = (now or datetime.now(tz=tz)).replace(second=0, microsecond=0)
-                base += timedelta(minutes=(15 - base.minute % 15) % 15 or 15)
-                changes["vacstart"] = _vacation_datetime_str(base)
-                changes["vacend"] = _vacation_datetime_str(base + timedelta(days=7))
 
         if not changes:
             return

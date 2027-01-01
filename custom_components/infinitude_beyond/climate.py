@@ -24,6 +24,7 @@ from homeassistant.const import PRECISION_TENTHS, PRECISION_WHOLE, UnitOfTempera
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import config_validation as cv, entity_platform
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.util import dt as dt_util
 
 from . import InfinitudeDataUpdateCoordinator, InfinitudeEntity
 from .const import (
@@ -131,10 +132,12 @@ class InfinitudeClimateBase(InfinitudeEntity, ClimateEntity):
     ):
         """Service: set any subset of the vacation config in one request."""
         fan_mode = next((f for f in InfFanMode if f.value == fan), None) if fan else None
+        # A time with no offset is in Home Assistant's timezone.  The system only
+        # knows the current UTC offset, which is wrong across a DST change.
         await self.system.set_vacation(
             enabled=enabled,
-            start=start,
-            end=end,
+            start=dt_util.as_utc(start) if start else None,
+            end=dt_util.as_utc(end) if end else None,
             heat=heat,
             cool=cool,
             fan=fan_mode,

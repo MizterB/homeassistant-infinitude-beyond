@@ -14,8 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import infinitude.api as api_module
@@ -260,9 +259,57 @@ async def test_set_vacation_enable_defaults_stale_window(infinitude, monkeypatch
     changes = _capture_changes(infinitude, monkeypatch)
     await infinitude.system.set_vacation(enabled=True)
     assert changes["vacat"] == "on"
-    # Short write format: no seconds, no offset.
-    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", changes["vacstart"])
-    assert "vacend" in changes
+    # Fixture clock is 08:00 (-05:00): next quarter hour, for seven days, in UTC.
+    assert changes["vacstart"] == "2024-01-15T13:15:00Z"
+    assert changes["vacend"] == "2024-01-22T13:15:00Z"
+
+
+@pytest.mark.parametrize("stored", [None, "2012-01-1T21:00:00-00:00"])
+async def test_set_vacation_enable_fills_in_missing_start(
+    infinitude, monkeypatch, stored
+):
+    infinitude._config["vacstart"] = infinitude._config["vacend"] = stored
+    changes = _capture_changes(infinitude, monkeypatch)
+    await infinitude.system.set_vacation(enabled=True, end=datetime(2024, 2, 1, 12))
+    assert changes["vacstart"] == "2024-01-15T13:15:00Z"
+    assert changes["vacend"] == "2024-02-01T17:00:00Z"
+
+
+@pytest.mark.parametrize("stored", [None, "2012-01-1T21:00:00-00:00"])
+async def test_set_vacation_enable_fills_in_missing_end(
+    infinitude, monkeypatch, stored
+):
+    infinitude._config["vacstart"] = infinitude._config["vacend"] = stored
+    changes = _capture_changes(infinitude, monkeypatch)
+    await infinitude.system.set_vacation(enabled=True, start=datetime(2024, 2, 1, 12))
+    assert changes["vacstart"] == "2024-02-01T17:00:00Z"
+    assert changes["vacend"] == "2024-02-08T17:00:00Z"
+
+
+async def test_set_vacation_new_end_keeps_current_start(infinitude, monkeypatch):
+    infinitude._config["vacstart"] = "2024-01-10T00:00:00Z"
+    infinitude._config["vacend"] = "2024-01-20T00:00:00Z"
+    changes = _capture_changes(infinitude, monkeypatch)
+    await infinitude.system.set_vacation(enabled=True, end=datetime(2024, 2, 1, 12))
+    assert changes == {"vacat": "on", "vacend": "2024-02-01T17:00:00Z"}
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        datetime(2024, 2, 1, 12),
+        datetime(2024, 2, 1, 12, tzinfo=timezone(timedelta(hours=-5))),
+        datetime(2024, 2, 1, 17, tzinfo=UTC),
+    ],
+)
+async def test_set_vacation_start_reads_back_as_the_same_time(
+    infinitude, monkeypatch, start
+):
+    changes = _capture_changes(infinitude, monkeypatch)
+    await infinitude.system.set_vacation(start=start)
+    assert changes == {"vacstart": "2024-02-01T17:00:00Z"}
+    infinitude._config.update(changes)
+    assert infinitude.system.vacation_start == datetime(2024, 2, 1, 17, tzinfo=UTC)
 
 
 async def test_set_vacation_keeps_valid_future_window(infinitude, monkeypatch):
