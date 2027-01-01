@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import pytest
@@ -49,6 +50,25 @@ async def test_system_actions_work_from_either_entity(hass, infinitude, target):
 
     await call("set_heat_source", heat_source="heat_pump")
     infinitude.system.set_heat_source.assert_awaited_once_with(HeatSource.HEATPUMP)
+
+
+async def test_vacation_times_without_an_offset_follow_dst(hass, infinitude):
+    # The system reports -05:00, but New York is at -04:00 in July.
+    await hass.config.async_set_time_zone("America/New_York")
+    zones, _vacation = _climates(hass)
+    await hass.services.async_call(
+        DOMAIN,
+        "set_vacation",
+        {
+            "entity_id": zones[0],
+            "start": "2024-02-01 12:00:00",
+            "end": "2024-07-01 12:00:00",
+        },
+        blocking=True,
+    )
+    kwargs = infinitude.system.set_vacation.await_args.kwargs
+    assert kwargs["start"] == datetime(2024, 2, 1, 17, tzinfo=UTC)
+    assert kwargs["end"] == datetime(2024, 7, 1, 16, tzinfo=UTC)
 
 
 async def test_hold_mode_is_not_supported_on_the_vacation_entity(hass, infinitude):
