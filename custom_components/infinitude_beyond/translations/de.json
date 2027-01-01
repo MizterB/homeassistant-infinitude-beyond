@@ -1,0 +1,97 @@
+{
+  "entity": {
+    "climate": {
+      "infinitude_beyond_translation": {
+        "state_attributes": {
+          "preset_mode": {
+            "state": {
+              "schedule": "Geplante Aktivität",
+              "home": "Zu Hause",
+              "away": "Abwesend",
+              "sleep": "Schlafen",
+              "wake": "Aufstehen",
+              "hold": "Unbegrenzt beibehalten",
+              "hold_until": "Bis zur nächsten Aktivität beibehalten",
+              "vacation": "Urlaub"
+            }
+          }
+        }
+      }
+    },
+    "datetime": {
+      "vacation_start": {
+        "name": "Urlaubsbeginn"
+      },
+      "vacation_end": {
+        "name": "Urlaubsende"
+      }
+    },
+    "sensor": {
+      "vacation": {
+        "name": "Urlaub",
+        "state": {
+          "disabled": "Deaktiviert",
+          "scheduled": "Geplant",
+          "active": "Aktiv",
+          "ended": "Beendet"
+        }
+      },
+      "furnace_status": {
+        "name": "Heizungsstatus",
+        "state": {
+          "off": "Aus",
+          "stage_1": "Stufe 1",
+          "stage_2": "Stufe 2",
+          "stage_3": "Stufe 3",
+          "stage_4": "Stufe 4",
+          "stage_5": "Stufe 5",
+          "defrost": "Abtauen",
+          "dehumidify": "Entfeuchten"
+        }
+      },
+      "heatpump_status": {
+        "name": "Status der Wärmepumpe",
+        "state": {
+          "off": "Aus",
+          "stage_1": "Stufe 1",
+          "stage_2": "Stufe 2",
+          "stage_3": "Stufe 3",
+          "stage_4": "Stufe 4",
+          "stage_5": "Stufe 5",
+          "defrost": "Abtauen",
+          "dehumidify": "Entfeuchten"
+        }
+      },
+      "heatpump_mode": {
+        "name": "Betriebsart der Wärmepumpe"
+      },
+      "heat_source": {
+        "name": "Wärmequelle",
+        "state": {
+          "system": "System",
+          "gas": "Gas",
+          "heat_pump": "Wärmepumpe"
+        }
+      }
+    }
+  },
+  "config": {
+    "abort": {
+      "already_configured": "Das Gerät ist bereits eingerichtet"
+    },
+    "error": {
+      "cannot_connect": "Verbindung fehlgeschlagen",
+      "invalid_auth": "Ungültige Zugangsdaten",
+      "unknown": "Unerwarteter Fehler"
+    },
+    "step": {
+      "user": {
+        "data": {
+          "host": "Host",
+          "port": "Port",
+          "ssl": "SSL verwenden"
+        }
+      }
+    }
+  }
+}
