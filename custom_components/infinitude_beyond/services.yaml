@@ -6,6 +6,8 @@ set_hold_mode:
     entity:
       integration: infinitude_beyond
       domain: climate
+      supported_features:
+        - climate.ClimateEntityFeature.PRESET_MODE
   fields:
     mode:
       selector:

@@ -90,6 +90,8 @@ async def async_setup_entry(
             ),
         },
         "async_set_hold_mode",
+        # Zones have presets and the Vacation entity doesn't.
+        required_features=[ClimateEntityFeature.PRESET_MODE],
     )
 
     platform.async_register_entity_service(
@@ -116,7 +118,34 @@ async def async_setup_entry(
     )
 
 
-class InfinitudeClimate(InfinitudeEntity, ClimateEntity):
+class InfinitudeClimateBase(InfinitudeEntity, ClimateEntity):
+    """Actions that apply to the whole system, whichever entity is targeted."""
+
+    async def async_set_heat_source(self, heat_source):
+        """Set the heat source for a dual-fuel system."""
+        source = next((hs for hs in InfHeatSource if hs.value == heat_source), None)
+        await self.system.set_heat_source(source)
+
+    async def async_set_vacation(
+        self, enabled=None, start=None, end=None, heat=None, cool=None, fan=None
+    ):
+        """Service: set any subset of the vacation config in one request."""
+        fan_mode = next((f for f in InfFanMode if f.value == fan), None) if fan else None
+        await self.system.set_vacation(
+            enabled=enabled,
+            start=start,
+            end=end,
+            heat=heat,
+            cool=cool,
+            fan=fan_mode,
+        )
+
+    async def async_clear_vacation(self):
+        """Service: disable vacation."""
+        await self.system.set_vacation(enabled=False)
+
+
+class InfinitudeClimate(InfinitudeClimateBase):
     """Representation of an Infinitude climate entity."""
 
     _attr_supported_features = (
@@ -411,13 +440,8 @@ class InfinitudeClimate(InfinitudeEntity, ClimateEntity):
             mode=hold_mode, activity=hold_activity, until=hold_until
         )
 
-    async def async_set_heat_source(self, heat_source):
-        """Set the heat source for a dual-fuel system."""
-        source = next((hs for hs in InfHeatSource if hs.value == heat_source), None)
-        await self.system.set_heat_source(source)
 
-
-class InfinitudeVacationClimate(InfinitudeEntity, ClimateEntity):
+class InfinitudeVacationClimate(InfinitudeClimateBase):
     """System-wide vacation, modeled as a thermostat on the system device."""
 
     _attr_name = "Vacation"
@@ -486,21 +510,3 @@ class InfinitudeVacationClimate(InfinitudeEntity, ClimateEntity):
         await self.system.set_vacation(
             fan=self._HA_TO_FAN.get(fan_mode, InfFanMode.AUTO)
         )
-
-    async def async_set_vacation(
-        self, enabled=None, start=None, end=None, heat=None, cool=None, fan=None
-    ):
-        """Service: set any subset of the vacation config in one request."""
-        fan_mode = next((f for f in InfFanMode if f.value == fan), None) if fan else None
-        await self.system.set_vacation(
-            enabled=enabled,
-            start=start,
-            end=end,
-            heat=heat,
-            cool=cool,
-            fan=fan_mode,
-        )
-
-    async def async_clear_vacation(self):
-        """Service: disable vacation."""
-        await self.system.set_vacation(enabled=False)
