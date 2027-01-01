@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -555,6 +556,33 @@ async def test_failed_config_save_does_not_block_later_writes(infinitude, monkey
     with pytest.raises(ConnectionError):
         await infinitude.system.set_hvac_mode(HVACMode.COOL)
     async with asyncio.timeout(5):
+        await infinitude.zones["1"].set_temperature(temperature=72)
+    assert infinitude.posts[-1]["path"] == "/api/1/hold"
+
+
+@pytest.mark.parametrize("write", ["setpoint", "config"])
+async def test_hung_write_times_out_and_frees_later_writes(
+    infinitude, monkeypatch, write
+):
+    real_post = infinitude._session.post
+    hang = asyncio.Event()
+
+    @asynccontextmanager
+    async def hung_post(*_, **__):
+        await hang.wait()
+        yield
+
+    monkeypatch.setattr(api_module, "WRITE_TIMEOUT", 0.05)
+    monkeypatch.setattr(infinitude._session, "post", hung_post)
+    async with asyncio.timeout(5):
+        with pytest.raises(TimeoutError):
+            if write == "setpoint":
+                await infinitude.zones["1"].set_temperature(temperature=72)
+            else:
+                await infinitude.system.set_hvac_mode(HVACMode.COOL)
+
+        monkeypatch.setattr(infinitude._session, "post", real_post)
+        monkeypatch.setattr(api_module, "WRITE_TIMEOUT", 5)
         await infinitude.zones["1"].set_temperature(temperature=72)
     assert infinitude.posts[-1]["path"] == "/api/1/hold"
 

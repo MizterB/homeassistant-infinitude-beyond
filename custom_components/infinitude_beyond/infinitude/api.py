@@ -28,6 +28,7 @@ _LOGGER = logging.getLogger(__name__)
 
 CONNECT_TIMEOUT: int = 30
 UPDATE_TIMEOUT: int = 30
+WRITE_TIMEOUT: int = 30
 STATUS_STALE_AFTER: float = 600
 
 # Known equipment status values -> translation slugs. Unknown values pass
@@ -151,7 +152,10 @@ class Infinitude:
         url = f"{self.url}{endpoint}"
         try:
             _LOGGER.debug("POST %s with %s and %s", url, data, kwargs)
-            async with self._session.post(url, data=data, **kwargs) as resp:
+            async with (
+                asyncio.timeout(WRITE_TIMEOUT),
+                self._session.post(url, data=data, **kwargs) as resp,
+            ):
                 text = await resp.text()
                 _LOGGER.debug(
                     "POST RESPONSE from %s with %s and %s is: %s",
@@ -204,15 +208,16 @@ class Infinitude:
         set the fields on its config, post it back.
         """
         async with self._write_lock:
-            doc = await self._get("/systems.json")
-            try:
-                system = doc["system"][0]
-                config = system["config"][0]
-            except (KeyError, IndexError, TypeError) as err:
-                raise ConnectionError("Unexpected systems document") from err
-            for key, value in changes.items():
-                config[key] = [value]
-            await self._post_json("/systems/infinitude", {"system": [system]})
+            async with asyncio.timeout(WRITE_TIMEOUT):
+                doc = await self._get("/systems.json")
+                try:
+                    system = doc["system"][0]
+                    config = system["config"][0]
+                except (KeyError, IndexError, TypeError) as err:
+                    raise ConnectionError("Unexpected systems document") from err
+                for key, value in changes.items():
+                    config[key] = [value]
+                await self._post_json("/systems/infinitude", {"system": [system]})
             await self.update()
 
     def _warn_non_json_post(self, endpoint: str) -> None:
