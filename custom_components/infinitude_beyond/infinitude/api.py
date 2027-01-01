@@ -1305,11 +1305,11 @@ class InfinitudeZone:
         elif temperature is not None and mode != HVACMode.COOL:
             heat = temperature
 
-        if single and heat is not None and cool is not None:
+        if single:
             deadband = self._infinitude.system.deadband
-            if mode == HVACMode.HEAT and cool < heat + deadband:
+            if mode == HVACMode.HEAT and (cool is None or cool < heat + deadband):
                 cool = heat + deadband
-            elif mode == HVACMode.COOL and heat > cool - deadband:
+            elif mode == HVACMode.COOL and (heat is None or heat > cool - deadband):
                 heat = cool - deadband
 
         if heat > cool:

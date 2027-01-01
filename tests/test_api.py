@@ -433,6 +433,22 @@ async def test_set_temperature_without_deadband_never_inverts(infinitude):
     assert (data["htsp"], data["clsp"]) == ("77.0", "77.0")
 
 
+@pytest.mark.parametrize(
+    ("mode", "missing", "expected"),
+    [("heat", "clsp", ("70.0", "72.0")), ("cool", "htsp", ("68.0", "70.0"))],
+)
+async def test_set_temperature_with_other_setpoint_missing(
+    infinitude, mode, missing, expected
+):
+    infinitude._config["mode"] = mode
+    infinitude._config["cfgdead"] = "2"
+    zone = next(z for z in infinitude._status["zones"]["zone"] if z["id"] == "1")
+    del zone[missing]
+    await infinitude.zones["1"].set_temperature(temperature=70)
+    data = _manual_activity(infinitude)
+    assert (data["htsp"], data["clsp"]) == expected
+
+
 async def test_set_temperature_explicit_heat_and_cool_unchanged(infinitude):
     await infinitude.zones["1"].set_temperature(
         temperature_heat=66, temperature_cool=79
