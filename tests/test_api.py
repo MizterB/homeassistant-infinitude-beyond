@@ -12,9 +12,10 @@ Tests are grouped into:
 
 from __future__ import annotations
 
+import asyncio
 import logging
-import re
-from datetime import timedelta
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import infinitude.api as api_module
@@ -259,9 +260,57 @@ async def test_set_vacation_enable_defaults_stale_window(infinitude, monkeypatch
     changes = _capture_changes(infinitude, monkeypatch)
     await infinitude.system.set_vacation(enabled=True)
     assert changes["vacat"] == "on"
-    # Short write format: no seconds, no offset.
-    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", changes["vacstart"])
-    assert "vacend" in changes
+    # Fixture clock is 08:00 (-05:00): next quarter hour, for seven days, in UTC.
+    assert changes["vacstart"] == "2024-01-15T13:15:00Z"
+    assert changes["vacend"] == "2024-01-22T13:15:00Z"
+
+
+@pytest.mark.parametrize("stored", [None, "2012-01-1T21:00:00-00:00"])
+async def test_set_vacation_enable_fills_in_missing_start(
+    infinitude, monkeypatch, stored
+):
+    infinitude._config["vacstart"] = infinitude._config["vacend"] = stored
+    changes = _capture_changes(infinitude, monkeypatch)
+    await infinitude.system.set_vacation(enabled=True, end=datetime(2024, 2, 1, 12))
+    assert changes["vacstart"] == "2024-01-15T13:15:00Z"
+    assert changes["vacend"] == "2024-02-01T17:00:00Z"
+
+
+@pytest.mark.parametrize("stored", [None, "2012-01-1T21:00:00-00:00"])
+async def test_set_vacation_enable_fills_in_missing_end(
+    infinitude, monkeypatch, stored
+):
+    infinitude._config["vacstart"] = infinitude._config["vacend"] = stored
+    changes = _capture_changes(infinitude, monkeypatch)
+    await infinitude.system.set_vacation(enabled=True, start=datetime(2024, 2, 1, 12))
+    assert changes["vacstart"] == "2024-02-01T17:00:00Z"
+    assert changes["vacend"] == "2024-02-08T17:00:00Z"
+
+
+async def test_set_vacation_new_end_keeps_current_start(infinitude, monkeypatch):
+    infinitude._config["vacstart"] = "2024-01-10T00:00:00Z"
+    infinitude._config["vacend"] = "2024-01-20T00:00:00Z"
+    changes = _capture_changes(infinitude, monkeypatch)
+    await infinitude.system.set_vacation(enabled=True, end=datetime(2024, 2, 1, 12))
+    assert changes == {"vacat": "on", "vacend": "2024-02-01T17:00:00Z"}
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        datetime(2024, 2, 1, 12),
+        datetime(2024, 2, 1, 12, tzinfo=timezone(timedelta(hours=-5))),
+        datetime(2024, 2, 1, 17, tzinfo=UTC),
+    ],
+)
+async def test_set_vacation_start_reads_back_as_the_same_time(
+    infinitude, monkeypatch, start
+):
+    changes = _capture_changes(infinitude, monkeypatch)
+    await infinitude.system.set_vacation(start=start)
+    assert changes == {"vacstart": "2024-02-01T17:00:00Z"}
+    infinitude._config.update(changes)
+    assert infinitude.system.vacation_start == datetime(2024, 2, 1, 17, tzinfo=UTC)
 
 
 async def test_set_vacation_keeps_valid_future_window(infinitude, monkeypatch):
@@ -385,19 +434,83 @@ async def test_activity_next_missing_is_quiet(infinitude, caplog):
     )
 
 
+def _manual_activity(infinitude) -> dict:
+    posts = [p for p in infinitude.posts if p["path"] == "/api/1/activity/manual"]
+    assert posts, "expected a POST to the manual activity endpoint"
+    return posts[-1]["data"]
+
+
 async def test_set_temperature_posts_manual_activity(infinitude):
+    # Fixture: system in heat, zone 1 htsp 68 / clsp 75.
     await infinitude.zones["1"].set_temperature(temperature=72)
 
-    activity_posts = [
-        p for p in infinitude.posts if p["path"] == "/api/1/activity/manual"
-    ]
-    assert activity_posts, "expected a POST to the manual activity endpoint"
-    data = activity_posts[0]["data"]
+    data = _manual_activity(infinitude)
     assert data["htsp"] == "72.0"
-    assert data["clsp"] == "72.0"
+    assert data["clsp"] == "75.0"  # heat mode: the cool setpoint is left alone
     assert "fan" in data
     # set_temperature should also place a hold.
     assert any(p["path"] == "/api/1/hold" for p in infinitude.posts)
+
+
+async def test_set_temperature_cool_mode_sets_only_clsp(infinitude):
+    infinitude._config["mode"] = "cool"
+    await infinitude.zones["1"].set_temperature(temperature=78)
+
+    data = _manual_activity(infinitude)
+    assert data["clsp"] == "78.0"
+    assert data["htsp"] == "68.0"
+
+
+async def test_set_temperature_pushes_other_setpoint_by_deadband(infinitude):
+    # A single setpoint that would cross the other one pushes it out of the way.
+    infinitude._config["cfgdead"] = "2"
+    await infinitude.zones["1"].set_temperature(temperature=76)  # heat, clsp 75
+    data = _manual_activity(infinitude)
+    assert (data["htsp"], data["clsp"]) == ("76.0", "78.0")
+
+    infinitude._config["mode"] = "cool"
+    infinitude._config["cfgdead"] = "2"
+    await infinitude.zones["1"].set_temperature(temperature=66)  # cool, htsp 68
+    data = _manual_activity(infinitude)
+    assert (data["htsp"], data["clsp"]) == ("64.0", "66.0")
+
+
+async def test_set_temperature_without_deadband_never_inverts(infinitude):
+    # No cfgdead in the fixture: pushed just far enough not to cross.
+    await infinitude.zones["1"].set_temperature(temperature=77)
+    data = _manual_activity(infinitude)
+    assert (data["htsp"], data["clsp"]) == ("77.0", "77.0")
+
+
+@pytest.mark.parametrize(
+    ("mode", "missing", "expected"),
+    [("heat", "clsp", ("70.0", "72.0")), ("cool", "htsp", ("68.0", "70.0"))],
+)
+async def test_set_temperature_with_other_setpoint_missing(
+    infinitude, mode, missing, expected
+):
+    infinitude._config["mode"] = mode
+    infinitude._config["cfgdead"] = "2"
+    zone = next(z for z in infinitude._status["zones"]["zone"] if z["id"] == "1")
+    del zone[missing]
+    await infinitude.zones["1"].set_temperature(temperature=70)
+    data = _manual_activity(infinitude)
+    assert (data["htsp"], data["clsp"]) == expected
+
+
+async def test_set_temperature_explicit_heat_and_cool_unchanged(infinitude):
+    await infinitude.zones["1"].set_temperature(
+        temperature_heat=66, temperature_cool=79
+    )
+    data = _manual_activity(infinitude)
+    assert (data["htsp"], data["clsp"]) == ("66.0", "79.0")
+
+
+async def test_set_temperature_rejects_inverted_pair_with_readable_message(infinitude):
+    with pytest.raises(ValueError, match=r"\(80\).*\(70\)"):
+        await infinitude.zones["1"].set_temperature(
+            temperature_heat=80, temperature_cool=70
+        )
 
 
 async def test_set_fan_mode_posts_manual_activity(infinitude):
@@ -407,6 +520,71 @@ async def test_set_fan_mode_posts_manual_activity(infinitude):
         p for p in infinitude.posts if p["path"] == "/api/1/activity/manual"
     ]
     assert activity_posts[0]["data"]["fan"] == "high"
+
+
+async def test_setpoint_waits_for_config_save_in_progress(infinitude):
+    # Home Assistant can run both service calls at once. modify_config saves the
+    # whole document it read, so a setpoint written in between would be lost.
+    await asyncio.gather(
+        infinitude.system.set_hvac_mode(HVACMode.COOL),
+        infinitude.zones["1"].set_temperature(temperature=76),
+    )
+    assert [p["path"] for p in infinitude.posts] == [
+        "/systems/infinitude",
+        "/api/1/activity/manual",
+        "/api/1/hold",
+    ]
+
+
+async def test_config_save_waits_for_setpoint_in_progress(infinitude):
+    await asyncio.gather(
+        infinitude.zones["1"].set_temperature(temperature=76),
+        infinitude.system.set_hvac_mode(HVACMode.COOL),
+    )
+    assert [p["path"] for p in infinitude.posts] == [
+        "/api/1/activity/manual",
+        "/api/1/hold",
+        "/systems/infinitude",
+    ]
+
+
+async def test_failed_config_save_does_not_block_later_writes(infinitude, monkeypatch):
+    async def boom(*_):
+        raise ConnectionError
+
+    monkeypatch.setattr(infinitude, "_post_json", boom)
+    with pytest.raises(ConnectionError):
+        await infinitude.system.set_hvac_mode(HVACMode.COOL)
+    async with asyncio.timeout(5):
+        await infinitude.zones["1"].set_temperature(temperature=72)
+    assert infinitude.posts[-1]["path"] == "/api/1/hold"
+
+
+@pytest.mark.parametrize("write", ["setpoint", "config"])
+async def test_hung_write_times_out_and_frees_later_writes(
+    infinitude, monkeypatch, write
+):
+    real_post = infinitude._session.post
+    hang = asyncio.Event()
+
+    @asynccontextmanager
+    async def hung_post(*_, **__):
+        await hang.wait()
+        yield
+
+    monkeypatch.setattr(api_module, "WRITE_TIMEOUT", 0.05)
+    monkeypatch.setattr(infinitude._session, "post", hung_post)
+    async with asyncio.timeout(5):
+        with pytest.raises(TimeoutError):
+            if write == "setpoint":
+                await infinitude.zones["1"].set_temperature(temperature=72)
+            else:
+                await infinitude.system.set_hvac_mode(HVACMode.COOL)
+
+        monkeypatch.setattr(infinitude._session, "post", real_post)
+        monkeypatch.setattr(api_module, "WRITE_TIMEOUT", 5)
+        await infinitude.zones["1"].set_temperature(temperature=72)
+    assert infinitude.posts[-1]["path"] == "/api/1/hold"
 
 
 # --------------------------------------------------------------------------- #

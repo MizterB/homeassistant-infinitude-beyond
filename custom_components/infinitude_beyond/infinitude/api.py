@@ -5,6 +5,7 @@ import json
 import logging
 import time
 from datetime import UTC, datetime, timedelta, timezone
+from functools import wraps
 from re import match
 
 from aiohttp import ClientSession
@@ -27,6 +28,7 @@ _LOGGER = logging.getLogger(__name__)
 
 CONNECT_TIMEOUT: int = 30
 UPDATE_TIMEOUT: int = 30
+WRITE_TIMEOUT: int = 30
 STATUS_STALE_AFTER: float = 600
 
 # Known equipment status values -> translation slugs. Unknown values pass
@@ -61,9 +63,25 @@ def _opstat_slug(value) -> str | None:
 def _vacation_datetime_str(dt: datetime) -> str:
     """Format a vacation timestamp the way Infinitude's UI writes it.
 
-    Local wall-clock, minute precision, no offset (e.g. 2026-07-01T10:00).
+    UTC with a Z (e.g. 2026-07-01T14:00:00Z).  Without an offset, the
+    thermostat can't be relied on to read it as local time.
     """
-    return dt.strftime("%Y-%m-%dT%H:%M")
+    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _serialize_writes(func):
+    """Run a zone write after any write already in progress.
+
+    The write then starts from refreshed data, and can't land between the read
+    and the save in modify_config, which would overwrite it.
+    """
+
+    @wraps(func)
+    async def wrapper(self, *args, **kwargs):
+        async with self._infinitude._write_lock:
+            return await func(self, *args, **kwargs)
+
+    return wrapper
 
 
 class Infinitude:
@@ -88,6 +106,7 @@ class Infinitude:
         self._energy: dict = {}
         self._profile: dict = {}
         self._warned_post_non_json: bool = False
+        self._write_lock = asyncio.Lock()
         self._status_advanced_at: float | None = None
         self._warned_status_stale: bool = False
 
@@ -133,7 +152,10 @@ class Infinitude:
         url = f"{self.url}{endpoint}"
         try:
             _LOGGER.debug("POST %s with %s and %s", url, data, kwargs)
-            async with self._session.post(url, data=data, **kwargs) as resp:
+            async with (
+                asyncio.timeout(WRITE_TIMEOUT),
+                self._session.post(url, data=data, **kwargs) as resp,
+            ):
                 text = await resp.text()
                 _LOGGER.debug(
                     "POST RESPONSE from %s with %s and %s is: %s",
@@ -185,16 +207,18 @@ class Infinitude:
         systems document to /systems/infinitude, so mirror that: pull the doc,
         set the fields on its config, post it back.
         """
-        doc = await self._get("/systems.json")
-        try:
-            system = doc["system"][0]
-            config = system["config"][0]
-        except (KeyError, IndexError, TypeError) as err:
-            raise ConnectionError("Unexpected systems document") from err
-        for key, value in changes.items():
-            config[key] = [value]
-        await self._post_json("/systems/infinitude", {"system": [system]})
-        await self.update()
+        async with self._write_lock:
+            async with asyncio.timeout(WRITE_TIMEOUT):
+                doc = await self._get("/systems.json")
+                try:
+                    system = doc["system"][0]
+                    config = system["config"][0]
+                except (KeyError, IndexError, TypeError) as err:
+                    raise ConnectionError("Unexpected systems document") from err
+                for key, value in changes.items():
+                    config[key] = [value]
+                await self._post_json("/systems/infinitude", {"system": [system]})
+            await self.update()
 
     def _warn_non_json_post(self, endpoint: str) -> None:
         """Log once that Infinitude sent an empty or non-JSON POST response."""
@@ -567,6 +591,15 @@ class InfinitudeSystem:
         await self._infinitude.modify_config({"mode": hvac_mode.value})
 
     @property
+    def deadband(self) -> float:
+        """Minimum gap between the heat and cool setpoints (cfgdead), 0 if unknown."""
+        val = self._config.get("cfgdead")
+        try:
+            return float(val) if val else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    @property
     def filter_level(self) -> int | None:
         """Filter level."""
         val = self._status.get("filtrlvl")
@@ -725,8 +758,8 @@ class InfinitudeSystem:
     def _vacation_datetime(self, value) -> datetime | None:
         """Parse a vacation window timestamp, tolerating single-digit fields.
 
-        Infinitude's UI writes UTC with a Z, but its default dates and this
-        client write local time with no offset.  The result is always local.
+        Infinitude's UI writes UTC with a Z, but its default dates are local
+        time with no offset.  The result is always local.
         """
         if not isinstance(value, str):
             return None
@@ -824,16 +857,24 @@ class InfinitudeSystem:
     ) -> None:
         """Write vacation config in a single request.
 
-        When enabling without an explicit window (or with a stale/past one),
-        default to the next quarter hour .. seven days later.
+        Enabling fills in what's missing when the configured window is absent or
+        past: start at the next quarter hour, end seven days after the start.
+        A start or end with no timezone is local time.
         """
-        # Write local wall-clock: reads apply the system timezone, so the
-        # written value must be in that same frame.
         tz = self.local_timezone
-        if start is not None:
-            start = start.replace(tzinfo=tz) if start.tzinfo is None else start.astimezone(tz)
-        if end is not None:
-            end = end.replace(tzinfo=tz) if end.tzinfo is None else end.astimezone(tz)
+        if start is not None and start.tzinfo is None:
+            start = start.replace(tzinfo=tz)
+        if end is not None and end.tzinfo is None:
+            end = end.replace(tzinfo=tz)
+
+        if enabled:
+            now = self.local_time or datetime.now(tz=tz)
+            cur_start, cur_end = self.vacation_start, self.vacation_end
+            if start is None and (not cur_start or not cur_end or cur_end <= now):
+                start = now.replace(second=0, microsecond=0)
+                start += timedelta(minutes=15 - start.minute % 15)
+            if start and end is None and (not cur_end or cur_end <= start):
+                end = start + timedelta(days=7)
 
         changes: dict = {}
         if enabled is not None:
@@ -848,15 +889,6 @@ class InfinitudeSystem:
             changes["vacmaxt"] = str(float(cool))
         if fan is not None:
             changes["vacfan"] = fan.value
-
-        if changes.get("vacat") == "on" and start is None and end is None:
-            now = self.local_time
-            cur_start, cur_end = self.vacation_start, self.vacation_end
-            if not cur_start or not cur_end or (now and cur_end <= now):
-                base = (now or datetime.now(tz=tz)).replace(second=0, microsecond=0)
-                base += timedelta(minutes=(15 - base.minute % 15) % 15 or 15)
-                changes["vacstart"] = _vacation_datetime_str(base)
-                changes["vacend"] = _vacation_datetime_str(base + timedelta(days=7))
 
         if not changes:
             return
@@ -1198,6 +1230,7 @@ class InfinitudeZone:
             _LOGGER.warning("'%s' is an unknown Occupancy", val)
         return occupancy
 
+    @_serialize_writes
     async def set_hold_mode(
         self,
         mode: HoldMode | None = None,
@@ -1208,6 +1241,15 @@ class InfinitudeZone:
 
         Default is to hold the current activity until the next scheduled activity
         """
+        await self._set_hold_mode(mode=mode, activity=activity, until=until)
+
+    async def _set_hold_mode(
+        self,
+        mode: HoldMode | None = None,
+        activity: Activity | None = None,
+        until: datetime | None = None,
+    ) -> None:
+        """Set hold mode; the caller holds the write lock."""
 
         # Default mode: Until time or next activity
         if mode is None:
@@ -1263,31 +1305,50 @@ class InfinitudeZone:
         await self._infinitude._post(endpoint, data)
         await self._infinitude.update()
 
+    @_serialize_writes
     async def set_temperature(
         self,
         temperature: float | None = None,
         temperature_heat: float | None = None,
         temperature_cool: float | None = None,
     ) -> None:
-        """Set new target temperature."""
+        """Set new target temperature.
+
+        A single ``temperature`` sets the setpoint for the current mode only
+        (heat -> htsp, cool -> clsp); in any other mode it sets both, as before.
+        If it would cross the other setpoint, that one is pushed out of the way
+        by the system's heat/cool deadband so the pair never inverts.
+        """
+
+        mode = self.hvac_mode
+        single = (
+            temperature is not None
+            and temperature_heat is None
+            and temperature_cool is None
+        )
 
         cool = self.temperature_cool
-        if temperature_cool:
+        if temperature_cool is not None:
             cool = temperature_cool
-        elif temperature:
+        elif temperature is not None and mode != HVACMode.HEAT:
             cool = temperature
 
         heat = self.temperature_heat
-        if temperature_heat:
+        if temperature_heat is not None:
             heat = temperature_heat
-        elif temperature:
+        elif temperature is not None and mode != HVACMode.COOL:
             heat = temperature
+
+        if single:
+            deadband = self._infinitude.system.deadband
+            if mode == HVACMode.HEAT and (cool is None or cool < heat + deadband):
+                cool = heat + deadband
+            elif mode == HVACMode.COOL and (heat is None or heat > cool - deadband):
+                heat = cool - deadband
 
         if heat > cool:
             raise ValueError(
-                "Heating temperature (%s) cannot be greater than cooling temperature (%s)",
-                heat,
-                cool,
+                f"Heating temperature ({heat}) cannot be greater than cooling temperature ({cool})"
             )
 
         # Update the 'manual' activity with the updated temperatures
@@ -1303,9 +1364,10 @@ class InfinitudeZone:
         await self._infinitude._post(endpoint, data)
 
         # Hold on the updated 'manual' activity until the next schedule change
-        await self.set_hold_mode(mode=HoldMode.UNTIL, activity=Activity.MANUAL)
+        await self._set_hold_mode(mode=HoldMode.UNTIL, activity=Activity.MANUAL)
         await self._infinitude.update()
 
+    @_serialize_writes
     async def set_fan_mode(self, fan_mode: FanMode) -> None:
         """Set the fan mode."""
 
@@ -1322,5 +1384,5 @@ class InfinitudeZone:
         await self._infinitude._post(endpoint, data)
 
         # Hold on the updated 'manual' activity until the next schedule change
-        await self.set_hold_mode(mode=HoldMode.UNTIL, activity=Activity.MANUAL)
+        await self._set_hold_mode(mode=HoldMode.UNTIL, activity=Activity.MANUAL)
         await self._infinitude.update()
