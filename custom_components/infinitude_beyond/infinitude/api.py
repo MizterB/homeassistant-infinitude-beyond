@@ -5,6 +5,7 @@ import json
 import logging
 import time
 from datetime import UTC, datetime, timedelta, timezone
+from functools import wraps
 from re import match
 
 from aiohttp import ClientSession
@@ -66,6 +67,21 @@ def _vacation_datetime_str(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M")
 
 
+def _serialize_writes(func):
+    """Run a zone write after any write already in progress.
+
+    The write then starts from refreshed data, and can't land between the read
+    and the save in modify_config, which would overwrite it.
+    """
+
+    @wraps(func)
+    async def wrapper(self, *args, **kwargs):
+        async with self._infinitude._write_lock:
+            return await func(self, *args, **kwargs)
+
+    return wrapper
+
+
 class Infinitude:
     """Object for interacting with the Infinitude API."""
 
@@ -88,6 +104,7 @@ class Infinitude:
         self._energy: dict = {}
         self._profile: dict = {}
         self._warned_post_non_json: bool = False
+        self._write_lock = asyncio.Lock()
         self._status_advanced_at: float | None = None
         self._warned_status_stale: bool = False
 
@@ -185,16 +202,17 @@ class Infinitude:
         systems document to /systems/infinitude, so mirror that: pull the doc,
         set the fields on its config, post it back.
         """
-        doc = await self._get("/systems.json")
-        try:
-            system = doc["system"][0]
-            config = system["config"][0]
-        except (KeyError, IndexError, TypeError) as err:
-            raise ConnectionError("Unexpected systems document") from err
-        for key, value in changes.items():
-            config[key] = [value]
-        await self._post_json("/systems/infinitude", {"system": [system]})
-        await self.update()
+        async with self._write_lock:
+            doc = await self._get("/systems.json")
+            try:
+                system = doc["system"][0]
+                config = system["config"][0]
+            except (KeyError, IndexError, TypeError) as err:
+                raise ConnectionError("Unexpected systems document") from err
+            for key, value in changes.items():
+                config[key] = [value]
+            await self._post_json("/systems/infinitude", {"system": [system]})
+            await self.update()
 
     def _warn_non_json_post(self, endpoint: str) -> None:
         """Log once that Infinitude sent an empty or non-JSON POST response."""
@@ -1198,6 +1216,7 @@ class InfinitudeZone:
             _LOGGER.warning("'%s' is an unknown Occupancy", val)
         return occupancy
 
+    @_serialize_writes
     async def set_hold_mode(
         self,
         mode: HoldMode | None = None,
@@ -1208,6 +1227,15 @@ class InfinitudeZone:
 
         Default is to hold the current activity until the next scheduled activity
         """
+        await self._set_hold_mode(mode=mode, activity=activity, until=until)
+
+    async def _set_hold_mode(
+        self,
+        mode: HoldMode | None = None,
+        activity: Activity | None = None,
+        until: datetime | None = None,
+    ) -> None:
+        """Set hold mode; the caller holds the write lock."""
 
         # Default mode: Until time or next activity
         if mode is None:
@@ -1263,6 +1291,7 @@ class InfinitudeZone:
         await self._infinitude._post(endpoint, data)
         await self._infinitude.update()
 
+    @_serialize_writes
     async def set_temperature(
         self,
         temperature: float | None = None,
@@ -1303,9 +1332,10 @@ class InfinitudeZone:
         await self._infinitude._post(endpoint, data)
 
         # Hold on the updated 'manual' activity until the next schedule change
-        await self.set_hold_mode(mode=HoldMode.UNTIL, activity=Activity.MANUAL)
+        await self._set_hold_mode(mode=HoldMode.UNTIL, activity=Activity.MANUAL)
         await self._infinitude.update()
 
+    @_serialize_writes
     async def set_fan_mode(self, fan_mode: FanMode) -> None:
         """Set the fan mode."""
 
@@ -1322,5 +1352,5 @@ class InfinitudeZone:
         await self._infinitude._post(endpoint, data)
 
         # Hold on the updated 'manual' activity until the next schedule change
-        await self.set_hold_mode(mode=HoldMode.UNTIL, activity=Activity.MANUAL)
+        await self._set_hold_mode(mode=HoldMode.UNTIL, activity=Activity.MANUAL)
         await self._infinitude.update()
